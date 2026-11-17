@@ -101,6 +101,20 @@ class VectorIndex:
 
         await self._db.run(write)
 
+    async def owners(self) -> set[int]:
+        """Les identifiants qui ont un vecteur pour ce modèle."""
+
+        def read(session: Session) -> set[int]:
+            return set(
+                session.scalars(
+                    select(Embedding.owner_id).where(
+                        Embedding.owner_type == self.owner_type, Embedding.model == self.model_id
+                    )
+                )
+            )
+
+        return await self._db.run(read)
+
     async def delete(self, owner_ids: Iterable[int]) -> None:
         ids = list(owner_ids)
         if not ids:

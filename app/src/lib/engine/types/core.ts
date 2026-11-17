@@ -51,6 +51,8 @@ export interface Preferences {
   /** Le modèle de relais, « fournisseur/modèle ». */
   relay_model: string;
   learn_from_conversations: boolean;
+  /** Tes consignes pour Jarvis : envoyées avec chaque message, jamais réécrites par la mémoire. */
+  consignes?: string;
   voice_enabled: boolean;
   voice_input_device: string | null;
   voice_output_device: string | null;

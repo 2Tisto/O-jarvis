@@ -9,12 +9,18 @@ la question dans la réponse (choix d'Octave, 10/11/2026), et la mémoire attend
   fait général.
 
 Dans le doute (confiance basse), le modèle d'extraction décide seul, comme avant.
+
+Un long texte écrit à la main (un profil de plusieurs phrases) n'est jamais réécrit par
+Jarvis : s'il semble faux, Jarvis le demande, et l'utilisateur le modifie lui-même dans la
+page Mémoire. Un « remplacer » écraserait tout son texte avec une seule phrase. Un souvenir
+court, lui, se remplace comme les autres : rien d'autre ne s'y perd.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ojarvis.memory.phrases import phrases
 from ojarvis.memory.store import SEPARATE_KINDS, MemoryHit, MemoryRecord
 from ojarvis.systeme1.decideurs import SEUIL_RIEN, Systeme1
 
@@ -87,7 +93,14 @@ async def examiner(systeme1: Systeme1, message: str, hits: list[MemoryHit], floo
     seuil = SEUIL_REMPLACER if maj is not None and maj.reponse == "remplacer" else SEUIL_GARDER
     if maj is None or maj.confiance < seuil:
         return Doute(incertain=incertain)
+    if maj.reponse == "remplacer" and ecrit_a_la_main(souvenir):
+        return Doute(souvenir, "demander", incertain)
     return Doute(souvenir, maj.reponse, incertain)
+
+
+def ecrit_a_la_main(souvenir: MemoryRecord) -> bool:
+    """Un long texte écrit à la main : Jarvis ne le réécrit jamais lui-même."""
+    return souvenir.source == "manuel" and bool(phrases(souvenir.content))
 
 
 def consignes(doute: Doute, *, poser: bool) -> list[str]:
@@ -98,6 +111,12 @@ def consignes(doute: Doute, *, poser: bool) -> list[str]:
             f"Tu sais que « {doute.souvenir.content} » ; l'utilisateur dit autre chose sur le "
             "même sujet sans dire si c'est toujours vrai. Dans ta réponse, demande-le-lui en "
             "une courte phrase."
+            + (
+                " Ce souvenir, il l'a écrit lui-même : s'il a changé, dis-lui qu'il peut le "
+                "modifier dans la page Mémoire."
+                if ecrit_a_la_main(doute.souvenir)
+                else ""
+            )
         )
     if doute.incertain == "demander":
         lignes.append(
@@ -119,8 +138,13 @@ def pour_extraction(doute: Doute, attente: Attente | None) -> list[str]:
         lignes.append(
             f"Jarvis venait de demander si ce souvenir est toujours vrai : id "
             f"{attente.souvenir.id} « {attente.souvenir.content} » (sa réponse : "
-            f"« {attente.question} »). Selon ce que répond l'utilisateur, remplace ce souvenir "
-            "ou garde-le."
+            f"« {attente.question} »). "
+            + (
+                "Il l'a écrit lui-même : ne le remplace jamais ; si ce n'est plus vrai, retiens "
+                "le fait nouveau à part."
+                if ecrit_a_la_main(attente.souvenir)
+                else "Selon ce que répond l'utilisateur, remplace ce souvenir ou garde-le."
+            )
         )
     if doute.remplace is not None:
         lignes.append(f"Ce message rend faux le souvenir id {doute.remplace} : remplace-le.")

@@ -208,6 +208,8 @@ class ContextEngine:
         systeme1: Systeme1 | None = None,
     ) -> None:
         self.systeme1 = systeme1
+        #: Les consignes de l'utilisateur pour Jarvis (Réglages), branchées par l'assemblage.
+        self.consignes: Callable[[], str] | None = None
         #: Le modèle plus fort disponible, s'il y en a un (branché par l'assemblage du moteur).
         self.plus_fort: Callable[[], PlusFort | None] | None = None
         self._memory = memory
@@ -218,14 +220,10 @@ class ContextEngine:
         self._timezone = timezone
 
     def system_text(self, channel: str) -> str:
-        return "\n\n".join(
-            [
-                PERSONA,
-                RULES,
-                STYLE.get(channel, STYLE["app"]),
-                french_now(self._clock(), self._timezone()),
-            ]
-        )
+        parts = [PERSONA, RULES, STYLE.get(channel, STYLE["app"])]
+        if self.consignes is not None and (consignes := self.consignes().strip()):
+            parts.append(f"Consignes de l'utilisateur pour toi, à suivre toujours :\n{consignes}")
+        return "\n\n".join([*parts, french_now(self._clock(), self._timezone())])
 
     async def build(
         self,

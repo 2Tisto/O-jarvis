@@ -16,6 +16,7 @@ import {
 import { useEngineOnline } from "../../lib/engine/store";
 import type { MemoryItem, MemoryKind } from "../../lib/engine/types";
 import { formatRelative } from "../../lib/format";
+import { Consignes } from "./Consignes";
 import { MemoryGraphView } from "./MemoryGraph";
 import styles from "./MemoryScreen.module.css";
 
@@ -280,6 +281,7 @@ export function MemoryScreen() {
           {view === "graphe" && <MemoryGraphView />}
         </Tabs.Content>
         <Tabs.Content value="liste" className={styles.panel}>
+          <Consignes />
           <AddMemory />
           <Tabs.Root
             value={tab}

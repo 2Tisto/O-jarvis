@@ -83,6 +83,15 @@ LOCAL_MODEL = "ministral-3:3b"
 LOCAL_PRELOAD_EVERY_S = 300.0
 
 
+def _brancher_reglages(
+    context: ContextEngine, router: ModelRouter, holder: dict[str, Preferences]
+) -> None:
+    """Ce que le contexte lit dans les réglages à chaque message : les consignes de
+    l'utilisateur, et le modèle plus fort à proposer."""
+    context.consignes = lambda: holder["value"].consignes
+    context.plus_fort = lambda: plus_fort_disponible(router, lambda: relay_policy(holder["value"]))
+
+
 @dataclass
 class Services:
     config: EngineConfig
@@ -172,9 +181,7 @@ class Services:
             else GemmaEmbedder(config.paths.cache_dir / "models" / GEMMA_FOLDER)
         )
         memory, conversations, graph, context = await _assemble_memory(db, bus, embedder)
-        context.plus_fort = lambda: plus_fort_disponible(
-            router, lambda: relay_policy(holder["value"])
-        )
+        _brancher_reglages(context, router, holder)
 
         acts = await _assemble_actions(
             config,

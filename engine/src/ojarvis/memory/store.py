@@ -28,6 +28,7 @@ from ojarvis.db.models import Embedding, MemoryItem
 from ojarvis.events.bus import EventBus
 from ojarvis.memory.calibration import calibration
 from ojarvis.memory.embeddings import Embedder, Vectors
+from ojarvis.memory.phrases import PhraseIndex, phrases
 from ojarvis.memory.vectors import VectorIndex
 from ojarvis.security.redaction import REDACTOR
 
@@ -126,6 +127,8 @@ class MemoryStore:
         self._embedder = embedder
         self._bus = bus
         self.index = VectorIndex(db, "memory", embedder.model_id, embedder.dim)
+        #: Les phrases des longs souvenirs, chacune avec son vecteur (`ojarvis.memory.phrases`).
+        self.phrases = PhraseIndex(db, embedder.model_id, embedder.dim)
         self._calibration = calibration(embedder.model_id)
         self._next_sweep = 0.0
 
@@ -136,6 +139,7 @@ class MemoryStore:
 
     async def start(self) -> None:
         await self.index.ensure()
+        await self.phrases.ensure()
         await self.forget_expired()
         await self._embed_missing()
 
@@ -154,6 +158,7 @@ class MemoryStore:
         ids = await self._db.run(remove)
         if ids:
             await self.index.delete(ids)
+            await self.phrases.oublier(ids)
             log.info("memory_expired", count=len(ids))
             for item_id in ids:
                 await self._publish("memory.deleted", {"id": item_id})
@@ -184,10 +189,21 @@ class MemoryStore:
             if vector is None:
                 return  # le modèle n'est pas prêt : on réessaiera au prochain démarrage
             await self.index.upsert(item_id, vector)
+        longs = {r.id: r.content for r in await self.items(limit=100_000) if phrases(r.content)}
+        faits = await self.phrases.indexes(list(longs))
+        for item_id in set(longs) - faits:
+            await self.phrases.indexer(item_id, longs[item_id], self._embed_passages)
 
     async def _publish(self, event: str, payload: dict[str, object]) -> None:
         if self._bus is not None:
             await self._bus.publish(event, payload, source="memoire")
+
+    async def _embed_passages(self, contents: list[str]) -> Vectors | None:
+        try:
+            return await self._embedder.embed(contents, "passage")
+        except Exception:
+            log.warning("memory_embedding_unavailable")
+            return None
 
     async def _embed_passage(self, content: str) -> Vectors | None:
         try:
@@ -258,6 +274,7 @@ class MemoryStore:
         record = await self._db.run(insert)
         if vector is not None:
             await self.index.upsert(record.id, vector)
+            await self.phrases.indexer(record.id, cleaned, self._embed_passages)
         await self._publish("memory.added", {"id": record.id, "kind": kind, "source": source})
         return record, True
 
@@ -316,6 +333,7 @@ class MemoryStore:
             vector = await self._embed_passage(record.content)
             if vector is not None:
                 await self.index.upsert(record.id, vector)
+                await self.phrases.indexer(record.id, record.content, self._embed_passages)
         await self._publish("memory.updated", {"id": record.id, "kind": record.kind})
         return record
 
@@ -328,6 +346,7 @@ class MemoryStore:
 
         await self._db.run(remove)
         await self.index.delete([item_id])
+        await self.phrases.oublier([item_id])
         await self._publish("memory.deleted", {"id": item_id})
 
     async def get(self, item_id: int) -> MemoryRecord:
@@ -380,6 +399,9 @@ class MemoryStore:
             vector = (await self._embedder.embed([query], "query"))[0]
             for item_id, score in await self.index.search(vector, k * 2):
                 scores[item_id] = (score, "sens")
+            for item_id, score in await self.phrases.chercher(vector, k):
+                if score > scores.get(item_id, (-1.0, ""))[0]:
+                    scores[item_id] = (score, "sens")
         except Exception:
             log.warning("memory_vector_search_unavailable")
         match = fts_query(query)

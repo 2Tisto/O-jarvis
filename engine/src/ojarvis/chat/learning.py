@@ -48,6 +48,7 @@ from ojarvis.systeme1.doutes import (
     CONFIANCE_SI_INCERTAIN,
     Attente,
     Doute,
+    ecrit_a_la_main,
     examiner,
     pour_extraction,
 )
@@ -238,6 +239,14 @@ class ChatLearning:
         await self._context.noter_attente(conversation_id, None)
         return attente
 
+    async def _a_la_main(self, item_id: int) -> bool:
+        """Un long texte écrit à la main n'est jamais réécrit par Jarvis : le fait nouveau
+        s'ajoute à part, et l'utilisateur corrige le sien dans la page Mémoire."""
+        try:
+            return ecrit_a_la_main(await self._memory.get(item_id))
+        except NotFoundError:
+            return False
+
     async def _triage(self, user: MessageRecord) -> Tri:
         """Sans Système 1, ou s'il se tait, le modèle décide seul, comme avant."""
         decisions = await self._systeme1.lire(user.content) if self._systeme1 else None
@@ -399,7 +408,11 @@ class ChatLearning:
                     efface=fin.expires_at is not None,
                 )
             remplace = fact.remplace if fact.remplace != protege else None
-            if remplace is not None and remplace in known_ids:
+            if (
+                remplace is not None
+                and remplace in known_ids
+                and not await self._a_la_main(remplace)
+            ):
                 await self._memory.update(
                     remplace,
                     content=fact.contenu,
