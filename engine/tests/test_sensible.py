@@ -23,7 +23,7 @@ from ojarvis.memory.embeddings import HashEmbedder, Kind, Vectors
 from ojarvis.memory.store import MemoryStore
 from ojarvis.services import Services
 from ojarvis.systeme1.decideurs import Choix, Decideurs, Systeme1
-from ojarvis.systeme1.sensible import personnel, secret
+from ojarvis.systeme1.sensible import consignes, personnel, secret
 from ojarvis.testing.chat import read_sse
 from tests.test_systeme1 import Apprentissage, message
 
@@ -48,6 +48,18 @@ def test_the_decider_alone_must_be_sure_to_call_it_a_secret() -> None:
     assert secret(vu(0.9, 0.05, 0.05), "ma carte : 4821 2032 5065 8525")
     assert secret(None, "mon IBAN : FR76 3000 6000 0112 3456 7890 189")
     assert not secret(vu(0.9, 0.05, 0.05), "appelle-moi au 06 12 34 56 78")
+
+
+def test_the_reply_says_what_the_memory_does_with_the_message() -> None:
+    # Vu le 11/11/2026 : « je ne garde pas ton numéro de passeport », alors qu'il le gardait.
+    passeport = {**vu(0.16, 0.41, 0.43), "apprendre": Choix("fait", 0.5)}
+    (ligne,) = consignes(passeport, "Mon numéro de passeport est 12AB34567")
+    assert "Ne dis pas que tu refuses de le garder" in ligne
+    (ligne,) = consignes(vu(0.1, 0.1, 0.8), "mon code PIN c'est 1234")
+    assert "rien n'en est gardé" in ligne
+    question = {**vu(0.16, 0.6, 0.24), "apprendre": Choix("rien", 0.7)}
+    assert consignes(question, "rappelle-moi mon numéro de passeport") == []
+    assert consignes(vu(0.8, 0.1, 0.1), "Quelle heure est-il ?") == []
 
 
 class MotsCles:

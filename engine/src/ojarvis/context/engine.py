@@ -16,11 +16,13 @@ from datetime import date, datetime, tzinfo
 from ojarvis.context.language import ENGLISH_HINT, english_requested
 from ojarvis.conversations.store import ConversationStore, MessageRecord
 from ojarvis.core.clock import local_timezone, utc_now
+from ojarvis.core.errors import NotFoundError
 from ojarvis.llm.types import Message
 from ojarvis.memory.calibration import CALIBRATIONS, calibration
 from ojarvis.memory.graph import GraphStore
 from ojarvis.memory.store import MemoryHit, MemoryRecord, MemoryStore
 from ojarvis.systeme1 import oubli
+from ojarvis.systeme1 import sensible as sensibles
 from ojarvis.systeme1.decideurs import Choix, Systeme1
 from ojarvis.systeme1.doutes import Attente, consignes, examiner
 from ojarvis.systeme1.plus_fort import PlusFort, proposer
@@ -206,11 +208,6 @@ class ContextEngine:
         systeme1: Systeme1 | None = None,
     ) -> None:
         self.systeme1 = systeme1
-        #: Par conversation, la question posée sur un souvenir dont la réponse est attendue
-        #: (lue et retirée par l'apprentissage, `ojarvis.chat.learning`).
-        self.attentes: dict[str, Attente] = {}
-        #: Les conversations où Jarvis a demandé s'il doit tout oublier (même lecteur).
-        self.confirmations: set[str] = set()
         #: Le modèle plus fort disponible, s'il y en a un (branché par l'assemblage du moteur).
         self.plus_fort: Callable[[], PlusFort | None] | None = None
         self._memory = memory
@@ -245,12 +242,13 @@ class ContextEngine:
         if english_requested(asked):
             system = f"{system}\n\n{ENGLISH_HINT}"
         decisions = await self._lire(user_text)
-        attendue = conversation_id in self.confirmations
+        attendue = await self._conversations.oubli_attendu(conversation_id)
         lignes = oubli.consignes(
             oubli.demande_oubli(decisions, user_text),
             confirmation=oubli.confirme(user_text) if attendue else None,
             texte=user_text,
         )
+        lignes += sensibles.consignes(decisions, user_text)
         lignes += await self._doutes(conversation_id, user_text)
         if lignes:
             system = "\n\n".join([system, *lignes])
@@ -306,10 +304,33 @@ class ContextEngine:
             return []
         hits = await self._memory.search(user_text, k=4)
         doute = await examiner(self.systeme1, user_text, hits, self._floor)
-        poser = conversation_id not in self.attentes
+        poser = await self.attente(conversation_id) is None
         if poser and doute.maj == "demander" and doute.souvenir is not None:
-            self.attentes[conversation_id] = Attente(doute.souvenir)
+            await self.noter_attente(conversation_id, Attente(doute.souvenir))
         return consignes(doute, poser=poser)
+
+    async def attente(self, conversation_id: str) -> Attente | None:
+        """La question posée sur un souvenir dans cette conversation, dont la réponse est
+        attendue (lue et retirée par l'apprentissage, `ojarvis.chat.learning`). Gardée avec la
+        conversation, elle survit à un redémarrage ; un souvenir effacé entre-temps l'annule."""
+        en_cours = await self._conversations.attente(conversation_id)
+        if en_cours is None:
+            return None
+        souvenir, question = en_cours
+        try:
+            return Attente(await self._memory.get(souvenir), question)
+        except NotFoundError:
+            await self._conversations.set_attente(conversation_id, None)
+            return None
+
+    async def noter_attente(self, conversation_id: str, attente: Attente | None) -> None:
+        """`attente` None : la question est tranchée."""
+        if attente is None:
+            await self._conversations.set_attente(conversation_id, None)
+        else:
+            await self._conversations.set_attente(
+                conversation_id, attente.souvenir.id, attente.question
+            )
 
     async def _memory_section(
         self, user_text: str, channel: str, *, sur_toi: bool = True

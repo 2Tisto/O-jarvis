@@ -22,6 +22,8 @@ Format inspiré de « Keep a Changelog ». Le détail de chaque évolution est d
 
 ### Corrigé
 - Le détail « N souvenirs utilisés » sous une réponse, et la proposition d'un modèle plus fort, ne disparaissent plus à la fin de la réponse, quand la conversation se recharge.
+- Une question que Jarvis a posée (« Tu as quitté Orange ? », « tout effacer ? ») survit à un redémarrage du moteur : elle est gardée avec la conversation.
+- Jarvis ne répond plus « je ne garde pas ton numéro de passeport » quand il le range à part : avant d'écrire, il sait ce que la mémoire fera du message (un secret n'est jamais gardé, une info personnelle est rangée à part).
 
 ## 1.4.0 — 2 novembre 2026
 

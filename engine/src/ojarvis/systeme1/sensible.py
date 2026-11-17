@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from ojarvis.systeme1.decideurs import Choix
+from ojarvis.systeme1.decideurs import SEUIL_RIEN, Choix
 
 #: Au-dessus, le décideur suffit. Mesuré le 11/11/2026 sur les phrases de test (62 + 83).
 SEUIL_SECRET = 0.6
@@ -48,6 +48,28 @@ def secret(decisions: Mapping[str, Choix] | None, texte: str) -> bool:
     if choix is None or choix.reponse != "secret":
         return False
     return choix.confiance >= SEUIL_SECRET or bool(_MOTS.search(texte))
+
+
+def consignes(decisions: Mapping[str, Choix] | None, texte: str) -> list[str]:
+    """Pour la réponse : qu'elle dise ce que la mémoire fera du message. Le 11/11/2026, Jarvis
+    a répondu « je ne garde pas ton numéro de passeport » alors qu'il le gardait à part."""
+    if secret(decisions, texte):
+        return [
+            "Ce message contient un secret (mot de passe, code, numéro de carte…) : rien n'en "
+            "est gardé dans ta mémoire. S'il te demande de le retenir, dis-lui que tu ne le "
+            "gardes pas."
+        ]
+    apprendre = decisions.get("apprendre") if decisions else None
+    rien = (
+        apprendre is not None and apprendre.reponse == "rien" and apprendre.confiance >= SEUIL_RIEN
+    )
+    if personnel(decisions) and not rien:
+        return [
+            "Ce message est personnel (santé, argent, adresse, papiers…) : ce que l'utilisateur "
+            "y dit de lui est rangé à part dans ta mémoire, et ne sert que quand il en parle. Ne "
+            "dis pas que tu refuses de le garder."
+        ]
+    return []
 
 
 def personnel(decisions: Mapping[str, Choix] | None) -> bool:

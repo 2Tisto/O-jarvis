@@ -290,6 +290,45 @@ class ConversationStore:
 
         await self._db.run(write)
 
+    async def attente(self, conversation_id: str) -> tuple[int, str] | None:
+        """Le souvenir sur lequel une question est posée, et la réponse qui la contient."""
+
+        def read(session: Session) -> tuple[int, str] | None:
+            c = session.get(Conversation, conversation_id)
+            if c is None or c.attente_souvenir is None:
+                return None
+            return c.attente_souvenir, c.attente_question or ""
+
+        return await self._db.run(read)
+
+    async def set_attente(
+        self, conversation_id: str, souvenir: int | None, question: str = ""
+    ) -> None:
+        """`souvenir` None : plus de question en attente."""
+
+        def write(session: Session) -> None:
+            c = session.get(Conversation, conversation_id)
+            if c is not None:
+                c.attente_souvenir = souvenir
+                c.attente_question = question if souvenir is not None else None
+
+        await self._db.run(write)
+
+    async def oubli_attendu(self, conversation_id: str) -> bool:
+        def read(session: Session) -> bool:
+            c = session.get(Conversation, conversation_id)
+            return c is not None and c.oubli_attendu
+
+        return await self._db.run(read)
+
+    async def set_oubli_attendu(self, conversation_id: str, attendu: bool) -> None:
+        def write(session: Session) -> None:
+            c = session.get(Conversation, conversation_id)
+            if c is not None:
+                c.oubli_attendu = attendu
+
+        await self._db.run(write)
+
     async def messages(self, conversation_id: str, *, limit: int = 200) -> list[MessageRecord]:
         def read(session: Session) -> list[MessageRecord]:
             rows = session.scalars(

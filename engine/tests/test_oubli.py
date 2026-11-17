@@ -91,6 +91,12 @@ def restants(client: TestClient) -> set[str]:
     return {m["content"] for m in client.get("/v1/memory").json()}
 
 
+def attendu(client: TestClient, services: Services, conversation: str) -> bool:
+    """Jarvis attend-il un « oui » pour tout oublier dans cette conversation ?"""
+    assert client.portal is not None
+    return client.portal.call(services.chat._conversations.oubli_attendu, conversation)
+
+
 def rien(**champs: Any) -> dict[str, Any]:
     return {"faits": [], **champs}
 
@@ -129,12 +135,13 @@ def test_everything_goes_only_after_a_yes(
     conversation = parler(client, services, "Oublie tout ce que tu sais sur moi", None)
     assert "demande-lui de confirmer" in scenario.systemes[0]
     assert len(restants(client)) == 4  # rien avant le « oui »
+    assert attendu(client, services, conversation)  # gardé avec la conversation
 
     parler(client, services, "Oui, vas-y", conversation)
     assert "L'utilisateur confirme" in scenario.systemes[1]
     assert restants(client) == {"Le PC a 8 Go de mémoire vive."}  # la machine n'est pas lui
     assert client.get("/v1/memory/graph").json()["entities"] == []
-    assert not services.context.confirmations
+    assert not attendu(client, services, conversation)
 
 
 def test_anything_but_yes_cancels(
@@ -147,7 +154,7 @@ def test_anything_but_yes_cancels(
     parler(client, services, "Non, finalement garde tout", conversation)
     assert "n'a pas confirmé" in scenario.systemes[1]
     assert len(restants(client)) == 4
-    assert not services.context.confirmations
+    assert not attendu(client, services, conversation)
 
 
 def test_jarvis_never_claims_to_have_forgotten_when_nothing_is_erased() -> None:

@@ -149,6 +149,10 @@ def test_jarvis_asks_in_its_reply_and_the_answer_settles_it(
         "L'utilisateur travaille chez Orange.",
         "L'utilisateur travaille chez Free.",
     }
+    # Gardée avec la conversation : elle survit à un redémarrage du moteur.
+    assert client.portal is not None
+    en_attente = client.portal.call(services.chat._conversations.attente, conversation)
+    assert en_attente == (orange, "Bravo ! Tu as quitté Orange ?")
 
     # « oui » seul n'apprend rien d'habitude ; ici, il répond à la question.
     parler(client, services, "oui", conversation)
@@ -158,7 +162,7 @@ def test_jarvis_asks_in_its_reply_and_the_answer_settles_it(
     apres = souvenirs(client)
     assert apres[orange] == "L'utilisateur ne travaille plus chez Orange."
     assert "L'utilisateur travaille chez Free." in apres.values()
-    assert not services.context.attentes
+    assert client.portal.call(services.context.attente, conversation) is None
 
 
 def test_a_clear_change_replaces_the_memory_even_if_the_model_forgets(

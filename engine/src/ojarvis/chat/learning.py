@@ -179,7 +179,7 @@ class ChatLearning:
         learn: bool = True,
     ) -> None:
         await self._conversations.index_exchange(user, reply)
-        attente = self._attente(conversation_id, reply)
+        attente = await self._attente(conversation_id, reply)
         if needs_title:
             await self._title(conversation_id, user, reply)
         decisions = await self._systeme1.lire(user.content) if self._systeme1 else None
@@ -190,9 +190,9 @@ class ChatLearning:
             user.id,
             sujet_change=resume_voulu(decisions),
         )
-        if conversation_id in self._context.confirmations:
+        if await self._conversations.oubli_attendu(conversation_id):
             # La réponse à « tout effacer ? » : un « oui » franc efface, le reste annule.
-            self._context.confirmations.discard(conversation_id)
+            await self._conversations.set_oubli_attendu(conversation_id, False)
             if oubli.confirme(user.content):
                 await self._tout_oublier()
             return
@@ -225,16 +225,18 @@ class ChatLearning:
                     await self._graph.delete_entity(entite.id)
         log.info("memory_wiped", souvenirs=effaces)
 
-    def _attente(self, conversation_id: str, reply: MessageRecord) -> Attente | None:
+    async def _attente(self, conversation_id: str, reply: MessageRecord) -> Attente | None:
         """La question sur un souvenir à laquelle ce message répond, s'il y en a une : le tour
         qui l'a posée y note sa réponse, le suivant (qui y répond) la retire."""
-        attente = self._context.attentes.get(conversation_id)
+        attente = await self._context.attente(conversation_id)
         if attente is None:
             return None
         if not attente.question:
             attente.question = reply.content[-400:]
+            await self._context.noter_attente(conversation_id, attente)
             return None
-        return self._context.attentes.pop(conversation_id)
+        await self._context.noter_attente(conversation_id, None)
+        return attente
 
     async def _triage(self, user: MessageRecord) -> Tri:
         """Sans Système 1, ou s'il se tait, le modèle décide seul, comme avant."""
@@ -358,7 +360,7 @@ class ChatLearning:
                 await self._memory.delete(item_id)
         log.info("memory_forgotten", count=len(vises), tout=extraction.oublie_tout)
         if extraction.oublie_tout:
-            self._context.confirmations.add(conversation_id)
+            await self._conversations.set_oubli_attendu(conversation_id, True)
         return vises
 
     async def _ranger(
