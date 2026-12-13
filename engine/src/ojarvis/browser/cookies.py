@@ -1,7 +1,11 @@
-"""Import des cookies d'un domaine depuis Chrome, Chromium ou Brave, sur ta demande.
+"""Import des cookies d'un ou plusieurs domaines depuis Chrome, Chromium ou Brave, sur ta
+demande.
 
-Rien n'est lu sans ton action dans Réglages > Navigateur, et seulement pour le domaine
-choisi. Format des navigateurs de la famille Chromium sous Linux :
+Rien n'est lu sans ton action dans Réglages > Navigateur, et seulement pour les domaines
+choisis. Pour t'aider à choisir, la liste des domaines du profil se lit sans aucune valeur
+de cookie : seulement les noms de domaine et leur nombre de cookies.
+
+Format des navigateurs de la famille Chromium sous Linux :
 - la base `Cookies` (SQLite) chiffre chaque valeur en AES-128-CBC ;
 - préfixe `v10` : clé fixe connue ; préfixe `v11` : mot de passe rangé par le navigateur
   dans le trousseau du système (« Chrome Safe Storage », « Brave Safe Storage »…) ;
@@ -14,9 +18,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import tempfile
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,8 +32,8 @@ from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from ojarvis.browser.vault import parents, related
-from ojarvis.core.errors import NotFoundError, UpstreamError
+from ojarvis.browser.vault import normalize_domain, parents, related
+from ojarvis.core.errors import InvalidInputError, NotFoundError, UpstreamError
 from ojarvis.core.logs import get_logger
 
 log = get_logger(__name__)
@@ -39,6 +46,63 @@ BROWSERS: dict[str, tuple[str, str, str]] = {
 }
 _CHROME_EPOCH_OFFSET_S = 11_644_473_600
 _SAME_SITE = {0: "None", 1: "Lax", 2: "Strict"}
+
+#: « co.uk », « com.bj » : un domaine sous un de ces niveaux garde trois parties.
+_SECOND_LEVELS = {"co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go", "gouv"}
+
+#: Domaines sensibles : décochés par défaut et signalés quand on en importe plusieurs.
+SENSITIVE_DOMAINS = frozenset(
+    {
+        # Messageries et comptes
+        "google.com",
+        "gmail.com",
+        "outlook.com",
+        "live.com",
+        "microsoft.com",
+        "microsoftonline.com",
+        "office.com",
+        "yahoo.com",
+        "proton.me",
+        "protonmail.com",
+        "icloud.com",
+        "apple.com",
+        "whatsapp.com",
+        "messenger.com",
+        "telegram.org",
+        "signal.org",
+        "discord.com",
+        "slack.com",
+        "facebook.com",
+        "instagram.com",
+        # Paiement
+        "paypal.com",
+        "stripe.com",
+        "wise.com",
+        "revolut.com",
+        "payoneer.com",
+        "binance.com",
+        "coinbase.com",
+        # Administration (code, hébergement, domaines)
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "amazon.com",
+        "aws.amazon.com",
+        "azure.com",
+        "cloudflare.com",
+        "vercel.com",
+        "netlify.com",
+        "heroku.com",
+        "digitalocean.com",
+        "ovh.com",
+        "godaddy.com",
+        "namecheap.com",
+    }
+)
+_SENSITIVE_WORDS = re.compile(
+    r"bank|banque|credit|wallet|paie|payment|mail|admin|login|auth|account|compte|secure|"
+    r"momo|mobilemoney|wave|vault|password"
+)
 
 
 @dataclass(frozen=True)
@@ -83,6 +147,34 @@ def find_sources(home: Path) -> list[BrowserSource]:
                 )
             )
     return sources
+
+
+@dataclass(frozen=True)
+class SiteCookies:
+    """Un domaine du profil et son nombre de cookies (aucune valeur lue)."""
+
+    domain: str
+    count: int
+    sensitive: bool
+
+
+def site_of(host: str) -> str | None:
+    """« .mail.google.com » → « google.com » ; « www.service.gouv.bj » → « service.gouv.bj »."""
+    labels = host.strip().lstrip(".").lower().removeprefix("www.").split(".")
+    if len(labels) < 2 or not labels[-1].isalpha():
+        return None  # localhost, adresse IP
+    keep = 3 if len(labels) >= 3 and labels[-2] in _SECOND_LEVELS and len(labels[-1]) == 2 else 2
+    try:
+        return normalize_domain(".".join(labels[-keep:]))
+    except InvalidInputError:
+        return None
+
+
+def is_sensitive(domain: str) -> bool:
+    """Banques, messageries, comptes administrateur : à cocher un par un, en connaissance."""
+    if any(domain == d or domain.endswith("." + d) for d in SENSITIVE_DOMAINS):
+        return True
+    return _SENSITIVE_WORDS.search(domain) is not None
 
 
 def find_source(home: Path, source_id: str) -> BrowserSource:
@@ -168,19 +260,9 @@ def _to_playwright(row: sqlite3.Row, value: str) -> dict[str, Any]:
     }
 
 
-def read_cookies(
-    source: BrowserSource, domain: str, *, password: bytes | None
-) -> list[dict[str, Any]]:
-    """Cookies utiles au domaine (lui, ses sous-domaines, ses parents), déchiffrés, au format
-    de Playwright.
-
-    La base est copiée d'abord : le navigateur peut être ouvert et la verrouiller.
-    """
-    keys: dict[bytes, list[bytes]] = {
-        b"v10": [derive_key(b"peanuts")],
-        b"v11": [derive_key(password)] if password else [],
-    }
-    keys[b"v11"].append(derive_key(b""))
+@contextlib.contextmanager
+def _open_copy(source: BrowserSource) -> Iterator[sqlite3.Connection]:
+    """La base copiée d'abord : le navigateur peut être ouvert et la verrouiller."""
     with tempfile.TemporaryDirectory(prefix="ojarvis-cookies-") as tmp:
         copy = Path(tmp) / "Cookies"
         try:
@@ -194,20 +276,73 @@ def read_cookies(
         connection = sqlite3.connect(copy)
         connection.row_factory = sqlite3.Row
         try:
-            meta = dict(connection.execute("SELECT key, value FROM meta").fetchall())
-            version = int(meta.get("version", 0) or 0)
+            yield connection
+        except sqlite3.Error as exc:
+            raise UpstreamError("Format de base de cookies inconnu.") from exc
+        finally:
+            connection.close()
+
+
+def list_domains(source: BrowserSource) -> list[SiteCookies]:
+    """Les domaines du profil, avec leur nombre de cookies : rien n'est déchiffré."""
+    with _open_copy(source) as connection:
+        rows = connection.execute(
+            "SELECT host_key, COUNT(*) AS n FROM cookies GROUP BY host_key"
+        ).fetchall()
+    counts: Counter[str] = Counter()
+    for row in rows:
+        site = site_of(str(row["host_key"] or ""))
+        if site is not None:
+            counts[site] += int(row["n"])
+    return [SiteCookies(d, n, is_sensitive(d)) for d, n in sorted(counts.items())]
+
+
+def read_cookies(
+    source: BrowserSource, domain: str, *, password: bytes | None
+) -> list[dict[str, Any]]:
+    """Cookies utiles au domaine (lui, ses sous-domaines, ses parents), déchiffrés, au format
+    de Playwright."""
+    result = read_cookies_many(source, [domain], password=password)[domain]
+    if isinstance(result, UpstreamError):
+        raise result
+    return result
+
+
+def read_cookies_many(
+    source: BrowserSource, domains: Iterable[str], *, password: bytes | None
+) -> dict[str, list[dict[str, Any]] | UpstreamError]:
+    """Pour chaque domaine choisi : ses cookies déchiffrés, ou l'erreur qui l'en empêche.
+
+    La base n'est copiée qu'une fois, quel que soit le nombre de domaines.
+    """
+    keys: dict[bytes, list[bytes]] = {
+        b"v10": [derive_key(b"peanuts")],
+        b"v11": [derive_key(password)] if password else [],
+    }
+    keys[b"v11"].append(derive_key(b""))
+    chosen = list(dict.fromkeys(domains))
+    found: dict[str, list[dict[str, Any]] | UpstreamError] = {}
+    with _open_copy(source) as connection:
+        meta = dict(connection.execute("SELECT key, value FROM meta").fetchall())
+        version = int(meta.get("version", 0) or 0)
+        rows_by_domain: dict[str, list[sqlite3.Row]] = {}
+        for domain in chosen:
             hosts = [h for parent in parents(domain) for h in (parent, "." + parent)]
             marks = ", ".join("?" for _ in hosts)
-            rows = connection.execute(
+            rows_by_domain[domain] = connection.execute(
                 "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, "  # noqa: S608
                 f"is_httponly, samesite FROM cookies WHERE host_key IN ({marks}) "
                 "OR host_key LIKE ?",
                 (*hosts, "%." + domain),
             ).fetchall()
-        except sqlite3.Error as exc:
-            raise UpstreamError("Format de base de cookies inconnu.") from exc
-        finally:
-            connection.close()
+    for domain, rows in rows_by_domain.items():
+        found[domain] = _decrypt_rows(rows, domain, keys=keys, version=version)
+    return found
+
+
+def _decrypt_rows(
+    rows: list[sqlite3.Row], domain: str, *, keys: dict[bytes, list[bytes]], version: int
+) -> list[dict[str, Any]] | UpstreamError:
     cookies: list[dict[str, Any]] = []
     unreadable = 0
     for row in rows:
@@ -225,5 +360,5 @@ def read_cookies(
             continue
         cookies.append(_to_playwright(row, value))
     if unreadable and not cookies:
-        raise UpstreamError("Cookies chiffrés illisibles (trousseau du navigateur inaccessible).")
+        return UpstreamError("Cookies chiffrés illisibles (trousseau du navigateur inaccessible).")
     return cookies

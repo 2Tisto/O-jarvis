@@ -21,7 +21,11 @@ from ojarvis.browser.cookies import (
     derive_key,
     encrypt_value,
     find_sources,
+    is_sensitive,
+    list_domains,
     read_cookies,
+    read_cookies_many,
+    site_of,
 )
 from ojarvis.browser.proxy import GuardProxy
 from ojarvis.browser.vault import CookieVault, filter_state, normalize_domain, parents, related
@@ -158,6 +162,53 @@ def test_old_schema_and_wrong_password(tmp_path: Path) -> None:
         decrypt_value(b"v99" + b"x" * 16, keys={b"v10": [key]}, host_key="a", meta_version=24)
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (".github.com", "github.com"),
+        ("api.github.com", "github.com"),
+        ("www.service-public.gouv.bj", "service-public.gouv.bj"),
+        (".bbc.co.uk", "bbc.co.uk"),
+        ("localhost", None),
+        ("192.168.1.10", None),
+    ],
+)
+def test_hosts_are_grouped_by_site(host: str, expected: str | None) -> None:
+    assert site_of(host) == expected
+
+
+def test_sensitive_domains_are_flagged() -> None:
+    assert is_sensitive("google.com")
+    assert is_sensitive("mail.yahoo.com")
+    assert is_sensitive("mabanque.bj")
+    assert is_sensitive("admin.example.org")
+    assert not is_sensitive("wikipedia.org")
+    assert not is_sensitive("lemonde.fr")
+
+
+def test_the_domain_list_reads_no_cookie_value(tmp_path: Path) -> None:
+    make_profile(tmp_path)
+    [source] = find_sources(tmp_path)
+    listed = [(d.domain, d.count, d.sensitive) for d in list_domains(source)]
+    assert listed == [
+        ("evilgithub.com", 1, False),
+        ("github.com", 3, True),
+        ("google.com", 1, True),
+    ]
+
+
+def test_several_domains_are_read_in_one_pass(tmp_path: Path) -> None:
+    make_profile(tmp_path)
+    [source] = find_sources(tmp_path)
+    found = read_cookies_many(source, ["github.com", "google.com", "absent.org"], password=PASSWORD)
+    github, google = found["github.com"], found["google.com"]
+    assert isinstance(github, list)
+    assert isinstance(google, list)
+    assert {c["name"] for c in github} == {"logged_in", "user_session", "clair"}
+    assert [c["name"] for c in google] == ["autre"]
+    assert found["absent.org"] == []
 
 
 # ---------------------------------------------------------------------- autorisations par l'API
