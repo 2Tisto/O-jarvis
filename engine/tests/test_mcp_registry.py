@@ -363,6 +363,30 @@ async def test_the_registry_gives_up_after_a_second_timeout() -> None:
             await registry.fetch(http, WIKI, "0.2.6")
 
 
+def test_install_right_after_a_try_does_not_launch_the_server_twice(
+    client: TestClient, services: Services, registry_api: list[str], isolated: list[Any]
+) -> None:
+    body = {"name": WIKI, "version": "0.2.6"}
+    assert client.post("/v1/mcp/probe", json=body).json()["ok"] is True
+    assert len(isolated) == 1
+    installed = client.post("/v1/mcp/servers", json={**body, "double_confirm": True}).json()
+    assert installed["id"] == "wikipedia-mcp-server"
+    # Pas de second essai : un seul lancement de plus, celui du serveur installé lui-même.
+    assert len(isolated) == 2
+    assert [t["name"] for t in installed["tools"]] == ["wikipedia_edit", "wikipedia_get_summary"]
+
+
+def test_other_settings_need_a_new_try_before_install(
+    client: TestClient, services: Services, registry_api: list[str], isolated: list[Any]
+) -> None:
+    body = {"name": WIKI, "version": "0.2.6"}
+    assert client.post("/v1/mcp/probe", json=body).json()["ok"] is True
+    changed = {**body, "variables": {"MCP_LOG_LEVEL": "debug"}, "double_confirm": True}
+    assert client.post("/v1/mcp/servers", json=changed).status_code == 201
+    assert len(isolated) == 3  # essai, nouvel essai (autres réglages), serveur installé
+    assert isolated[1][2] == {"MCP_LOG_LEVEL": "debug"}
+
+
 def test_keys_go_to_the_keyring_and_never_come_back(
     client: TestClient,
     services: Services,
