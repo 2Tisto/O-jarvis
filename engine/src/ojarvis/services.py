@@ -40,6 +40,7 @@ from ojarvis.browser.service import BrowserAccess
 from ojarvis.chat.service import ChatService
 from ojarvis.config import EngineConfig
 from ojarvis.context.engine import ContextEngine
+from ojarvis.conversations.search import HistorySearch
 from ojarvis.conversations.store import ConversationStore
 from ojarvis.core.clock import utc_now
 from ojarvis.core.logs import get_logger
@@ -113,6 +114,7 @@ class Services:
     embedder: Embedder
     memory: MemoryStore
     conversations: ConversationStore
+    history_search: HistorySearch
     context: ContextEngine
     chat: ChatService
     voice: VoiceService
@@ -269,6 +271,7 @@ class Services:
             embedder=embedder,
             memory=memory,
             conversations=conversations,
+            history_search=HistorySearch(db, embedder, conversations),
             context=context,
             chat=chat,
             voice=voice,

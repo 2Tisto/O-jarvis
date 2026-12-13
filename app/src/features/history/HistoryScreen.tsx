@@ -16,6 +16,7 @@ import { useEngineOnline } from "../../lib/engine/store";
 import type { Conversation } from "../../lib/engine/types";
 import { formatRelative } from "../../lib/format";
 import styles from "./HistoryScreen.module.css";
+import { SearchVia } from "./SearchVia";
 
 function ConversationRow({ conversation }: { conversation: Conversation }) {
   const navigate = useNavigate();
@@ -85,6 +86,7 @@ function ConversationRow({ conversation }: { conversation: Conversation }) {
       <span className={styles.meta}>
         {formatRelative(conversation.updated_at)} · {conversation.message_count} message
         {conversation.message_count > 1 ? "s" : ""}
+        <SearchVia via={conversation.via} />
       </span>
       {!editing && (
         <div className={styles.actions}>
@@ -146,7 +148,7 @@ export function HistoryScreen() {
   else if (conversations.data.length === 0)
     content = deferred ? (
       <EmptyState title="Aucun résultat">
-        Aucune conversation ne contient « {deferred} ».
+        Aucune conversation ne parle de « {deferred} ».
       </EmptyState>
     ) : (
       <EmptyState title="Pas encore de conversation">
@@ -166,7 +168,7 @@ export function HistoryScreen() {
     <div className={styles.page}>
       <PageHeader
         title="Historique"
-        description="Toutes tes conversations, texte et voix. Recherche dans les messages."
+        description="Toutes tes conversations, texte et voix. Recherche par mot ou par sens."
       />
       <div className={styles.search}>
         <Search aria-hidden="true" />
@@ -177,7 +179,7 @@ export function HistoryScreen() {
           id={searchId}
           type="search"
           className={styles.searchInput}
-          placeholder="Rechercher un mot…"
+          placeholder="Rechercher un mot ou une idée…"
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);

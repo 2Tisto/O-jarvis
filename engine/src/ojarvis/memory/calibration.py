@@ -21,6 +21,10 @@ class Calibration:
     #: Le score d'un souvenir trouvé seulement par les mots : juste sous le seuil de pertinence,
     #: pour qu'une bonne réponse par le sens passe devant.
     word_score: float
+    #: En dessous, une conversation trouvée par le sens reste hors de la recherche de
+    #: l'Historique. Plus haut que `relevance_floor` : chaque phrase des longues réponses y a
+    #: son vecteur, et la meilleure de beaucoup de phrases monte plus haut.
+    history_floor: float
 
 
 CALIBRATIONS: dict[str, Calibration] = {
@@ -28,13 +32,26 @@ CALIBRATIONS: dict[str, Calibration] = {
     # bonnes réponses 0,69-0,85, mauvaises 0,65 en médiane et 0,69 au 9e décile ; un même fait
     # redit autrement 0,95-0,99, deux faits voisins 0,85-0,90 ; une même demande redite
     # 0,73-0,99, deux demandes différentes 0,59-0,80.
-    "eg2": Calibration(relevance_floor=0.69, duplicate=0.94, same_request=0.85, word_score=0.67),
+    # Historique, mesuré le 13/12/2026 par tools/history_bench.py (27 conversations et 57
+    # questions inventées) : à 0,74, 41 bonnes conversations sur 43 restent, et 12 recherches
+    # sans réponse sur 14 ne rendent rien.
+    "eg2": Calibration(
+        relevance_floor=0.69,
+        duplicate=0.94,
+        same_request=0.85,
+        word_score=0.67,
+        history_floor=0.74,
+    ),
     # Mots hachés (les tests) : deux textes qui partagent quelques mots dépassent déjà 0,2.
-    "hash": Calibration(relevance_floor=0.2, duplicate=0.95, same_request=0.95, word_score=0.78),
+    "hash": Calibration(
+        relevance_floor=0.2, duplicate=0.95, same_request=0.95, word_score=0.78, history_floor=0.2
+    ),
 }
 
 #: Un modèle sans mesure : des seuils prudents.
-DEFAULT = Calibration(relevance_floor=0.5, duplicate=0.95, same_request=0.95, word_score=0.78)
+DEFAULT = Calibration(
+    relevance_floor=0.5, duplicate=0.95, same_request=0.95, word_score=0.78, history_floor=0.6
+)
 
 
 def calibration(model_id: str) -> Calibration:

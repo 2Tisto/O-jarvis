@@ -50,12 +50,13 @@ _FTS_WORD = re.compile(r"\w{3,}", re.UNICODE)
 _SWEEP_EVERY_S = 60.0
 
 
-def fts_query(text_value: str) -> str | None:
-    """Requête FTS5 sûre : mots entre guillemets, reliés par OR (aucune syntaxe utilisateur)."""
+def fts_query(text_value: str, *, tous: bool = False) -> str | None:
+    """Requête FTS5 sûre : mots entre guillemets (aucune syntaxe utilisateur), reliés par OR,
+    ou tous exigés (`tous`)."""
     words = list(dict.fromkeys(w.lower() for w in _FTS_WORD.findall(text_value)))[:12]
     if not words:
         return None
-    return " OR ".join(f'"{w}"' for w in words)
+    return (" AND " if tous else " OR ").join(f'"{w}"' for w in words)
 
 
 @dataclass(frozen=True, slots=True)

@@ -229,8 +229,6 @@ async def test_conversation_lifecycle(conversations: ConversationStore) -> None:
     listed = await conversations.recent()
     assert listed[0].message_count == 2
     assert listed[0].preview == "Noté."
-    assert [r.id for r in await conversations.recent(query="cafe")] == [conversation.id]
-    assert await conversations.recent(query="?") == []
     renamed = await conversations.rename(conversation.id, "  Café   du matin ")
     assert renamed.title == "Café du matin"
     with pytest.raises(InvalidInputError):

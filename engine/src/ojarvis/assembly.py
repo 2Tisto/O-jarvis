@@ -323,6 +323,8 @@ async def _assemble_memory(
     await memory.start()
     conversations = ConversationStore(db, embedder)
     await conversations.start()
+    # Les longues réponses, phrase par phrase, pour la recherche de l'Historique.
+    bus.subscribe("chat.completed", conversations.phrases.on_completed)
     graph = GraphStore(db, bus)
     context = ContextEngine(
         memory,
