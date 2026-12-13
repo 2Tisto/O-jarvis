@@ -1,4 +1,6 @@
-"""Conversations et messages, avec recherche plein texte et « souvenirs » par le sens."""
+"""Conversations et messages, et leurs vecteurs pour les retrouver par le sens.
+
+La recherche de l'Historique est dans `ojarvis.conversations.search`."""
 
 from __future__ import annotations
 
@@ -7,9 +9,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from ojarvis.conversations.phrases import PhrasesDesReponses
 from ojarvis.core.clock import utc_now
 from ojarvis.core.errors import InvalidInputError, NotFoundError
 from ojarvis.core.logs import get_logger
@@ -17,7 +20,6 @@ from ojarvis.core.text import plain_text
 from ojarvis.db.engine import Database
 from ojarvis.db.models import ChatMessage, Conversation, Embedding
 from ojarvis.memory.embeddings import Embedder
-from ojarvis.memory.store import fts_query
 from ojarvis.memory.vectors import VectorIndex
 
 log = get_logger(__name__)
@@ -89,10 +91,13 @@ class ConversationStore:
         self.index = VectorIndex(db, "message", embedder.model_id, embedder.dim)
         #: Tes demandes seules (sans les réponses, qui varient) : pour repérer ce qui revient.
         self.requests = VectorIndex(db, "requete", embedder.model_id, embedder.dim)
+        #: Les phrases des longues réponses, pour retrouver une conversation par un détail.
+        self.phrases = PhrasesDesReponses(db, embedder)
 
     async def start(self) -> None:
         await self.index.ensure()
         await self.requests.ensure()
+        await self.phrases.ensure()
 
     async def create(self, channel: str = "app", title: str = DEFAULT_TITLE) -> ConversationRecord:
         now = utc_now()
@@ -123,25 +128,12 @@ class ConversationStore:
         return await self._db.run(read)
 
     async def recent(
-        self, *, limit: int = 50, before: datetime | None = None, query: str | None = None
+        self, *, limit: int = 50, before: datetime | None = None
     ) -> list[ConversationRecord]:
-        match = fts_query(query) if query else None
-
         def read(session: Session) -> list[ConversationRecord]:
             stmt = select(Conversation).where(Conversation.archived.is_(False))
             if before is not None:
                 stmt = stmt.where(Conversation.updated_at < before)
-            if query is not None:
-                if match is None:
-                    return []
-                hits = session.execute(
-                    text(
-                        "SELECT DISTINCT m.conversation_id FROM messages_fts f "
-                        "JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH :q"
-                    ),
-                    {"q": match},
-                ).scalars()
-                stmt = stmt.where(Conversation.id.in_(list(hits)))
             conversations = list(
                 session.scalars(stmt.order_by(Conversation.updated_at.desc()).limit(limit))
             )
@@ -204,6 +196,7 @@ class ConversationStore:
         message_ids = await self._db.run(remove)
         await self.index.delete(message_ids)
         await self.requests.delete(message_ids)
+        await self.phrases.oublier(message_ids)
 
     async def add_message(
         self,
@@ -355,8 +348,9 @@ class ConversationStore:
 
     async def index_missing(self) -> int:
         """Les échanges passés sans vecteur pour ce modèle (le modèle de sens a changé) le
-        reçoivent, du plus récent au plus ancien. Rend le nombre d'échanges indexés ; s'arrête
-        si le modèle n'est pas prêt (la suite se fera au prochain démarrage)."""
+        reçoivent, du plus récent au plus ancien, puis les longues réponses leurs phrases.
+        Rend le nombre d'échanges et de réponses indexés ; s'arrête si le modèle n'est pas
+        prêt (la suite se fera au prochain démarrage)."""
 
         def missing(session: Session) -> list[tuple[MessageRecord, MessageRecord]]:
             indexed = select(Embedding.owner_id).where(
@@ -387,9 +381,9 @@ class ConversationStore:
         done = 0
         for user, reply in await self._db.run(missing):
             if not await self.index_exchange(user, reply):
-                break
+                return done
             done += 1
-        return done
+        return done + await self.phrases.completer()
 
     async def index_request(self, message: MessageRecord) -> None:
         try:

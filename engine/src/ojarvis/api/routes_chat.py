@@ -150,6 +150,8 @@ class ConversationOut(BaseModel):
     updated_at: datetime
     message_count: int
     preview: str
+    #: Avec une recherche : trouvée par le sens, par les mots, ou les deux.
+    via: Literal["sens", "mots", "les deux"] | None = None
 
 
 class MessageOut(BaseModel):
@@ -192,7 +194,10 @@ async def list_conversations(
     before: datetime | None = None,
     q: Annotated[str | None, Query(max_length=200)] = None,
 ) -> list[ConversationOut]:
-    rows = await services.conversations.recent(limit=limit, before=before, query=q)
+    if q is not None and q.strip():
+        found = await services.history_search.chercher(q, limit=limit, before=before)
+        return [_conversation(t.conversation).model_copy(update={"via": t.via}) for t in found]
+    rows = await services.conversations.recent(limit=limit, before=before)
     return [_conversation(r) for r in rows]
 
 
