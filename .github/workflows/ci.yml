@@ -12,10 +12,13 @@ concurrency:
 permissions:
   contents: read
 
+# Chaque job prend 6 min au plus : à 20 min, un test bloqué fait échouer la CI au lieu
+# de la figer jusqu'à 6 h, la limite de GitHub.
 jobs:
   moteur:
     name: Moteur Python
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: engine
@@ -40,13 +43,15 @@ jobs:
       - name: Typage strict
         run: uv run mypy src tests tools
       - name: Tests et couverture
-        run: uv run pytest -m "not real" -rs --cov --cov-report=term --cov-fail-under=80
+        # Un test de plus de 5 min affiche dans le journal la ligne où il attend.
+        run: uv run pytest -m "not real" -rs -o faulthandler_timeout=300 --cov --cov-report=term --cov-fail-under=80
       - name: Audit des dépendances
         run: uv run --with pip-audit pip-audit --skip-editable --progress-spinner off
 
   shell:
     name: O-jarvis Shell
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: shell
@@ -67,11 +72,13 @@ jobs:
       - name: Typage strict
         run: uv run mypy src tests
       - name: Tests
-        run: uv run pytest -m "not real" -rs
+        # Un test de plus de 5 min affiche dans le journal la ligne où il attend.
+        run: uv run pytest -m "not real" -rs -o faulthandler_timeout=300
 
   interface:
     name: Interface React
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: app
@@ -100,6 +107,7 @@ jobs:
     name: Bout en bout (interface + vrai moteur)
     needs: [moteur, interface]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
@@ -141,6 +149,7 @@ jobs:
   coque:
     name: Coque Tauri (Rust)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: app/src-tauri
