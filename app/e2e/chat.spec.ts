@@ -103,7 +103,9 @@ test("la mémoire se consulte, s'enrichit, se corrige et oublie", async ({ page 
 
   await item.getByRole("button", { name: "J'aime le thé à la menthe." }).click();
   await page.getByLabel("Modifier ce souvenir").fill("J'aime le thé vert.");
-  await page.getByRole("button", { name: "Enregistrer" }).click();
+  // « Tes consignes pour Jarvis » a aussi son bouton « Enregistrer » : celui du souvenir.
+  const souvenirs = page.getByRole("list", { name: "Souvenirs" });
+  await souvenirs.getByRole("button", { name: "Enregistrer" }).click();
   const edited = page.getByRole("listitem").filter({ hasText: "thé vert" });
   await expect(edited).toBeVisible();
   await edited.getByRole("button", { name: /Épingler/ }).click();
