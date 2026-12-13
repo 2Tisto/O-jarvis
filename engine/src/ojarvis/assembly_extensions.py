@@ -13,6 +13,7 @@ from ojarvis.agents.orchestrator import Orchestrator
 from ojarvis.agents.specialists import STARTERS
 from ojarvis.chat.service import ChatService
 from ojarvis.config import EngineConfig
+from ojarvis.conversations.store import ConversationStore
 from ojarvis.db.engine import Database
 from ojarvis.events.bus import EventBus
 from ojarvis.integrations.google import GoogleAccount, attach_agenda
@@ -90,6 +91,7 @@ async def _assemble_remote(  # noqa: PLR0917 - un assemblage, pas une logique
     backend: SecretBackend,
     bus: EventBus,
     chat: ChatService,
+    conversations: ConversationStore,
 ) -> tuple[GoogleAccount, TelegramService]:
     """Ce qui relie Jarvis à tes comptes : Google (agenda) et Telegram (téléphone)."""
     google = GoogleAccount(http=http, secret=secrets.get, backend=backend, bus=bus)
@@ -107,6 +109,7 @@ async def _assemble_remote(  # noqa: PLR0917 - un assemblage, pas une logique
         executor=acts.executor,
         notifier=acts.notifier,
         bus=bus,
+        conversations=conversations,
         transcriber=GroqTranscriber(lambda: secrets.get("GROQ_API_KEY"), http),
     )
     return google, telegram

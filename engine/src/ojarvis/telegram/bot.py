@@ -6,6 +6,10 @@
 - Un plan de niveau 2 proposé pendant l'échange arrive avec deux boutons, « Valider » et
   « Refuser ». Un plan de niveau 3 ne se valide jamais depuis Telegram : il attend dans
   l'app, où la double confirmation est possible.
+- `/nouveau` (alias `/clear`) : le message suivant démarre une nouvelle conversation,
+  l'ancienne reste dans Historique. `/historique` liste les dernières conversations en
+  boutons ; un appui reprend celle choisie et rappelle ses derniers messages
+  (`commandes.py`).
 - Les rappels et résultats des automatisations te parviennent aussi ici.
 
 Le jeton du bot fait partie de l'adresse de l'API : aucune adresse n'est jamais écrite
@@ -26,10 +30,12 @@ import httpx
 from ojarvis.agent.executor import DoubleConfirmationRequiredError, PlanExecutor
 from ojarvis.agent.plans import PlanStore
 from ojarvis.chat.service import ChatService
+from ojarvis.conversations.store import ConversationStore
 from ojarvis.core.errors import EngineError
 from ojarvis.core.logs import get_logger
 from ojarvis.events.bus import EventBus
 from ojarvis.notifications import Notice, Notifier
+from ojarvis.telegram.commandes import NAMES, TelegramCommands, command_name
 from ojarvis.voice.stt import SttError
 from ojarvis.voice.stt_online import GroqTranscriber
 
@@ -69,12 +75,17 @@ class TelegramService:
         executor: PlanExecutor,
         notifier: Notifier,
         bus: EventBus,
+        conversations: ConversationStore | None = None,
         transcriber: GroqTranscriber | None = None,
         api: str = API,
     ) -> None:
         self._http = http
         self._secret = secret
         self._chat = chat
+        #: Sans injection explicite, on retrouve le store du service de chat.
+        self._commands = TelegramCommands(
+            conversations or getattr(chat, "_conversations", None), self._call, self._send
+        )
         self._plans = plans
         self._executor = executor
         self._notifier = notifier
@@ -137,6 +148,7 @@ class TelegramService:
                     self.status.bot = str(me.get("username", ""))
                     self.status.last_error = None
                     log.info("telegram_connected", bot=self.status.bot)
+                    await self._commands.register()
                 updates = await self._call(
                     "getUpdates",
                     offset=self._offset,
@@ -178,6 +190,16 @@ class TelegramService:
                 return
         if not text:
             await self._send(chat_id, "Je comprends le texte et les messages vocaux.")
+            return
+        command = command_name(text)
+        if command in NAMES:
+            self.status.handled += 1
+            await self._bus.publish("telegram.command", {"command": command})
+            if command == "historique":
+                await self._commands.history(chat_id)
+            else:
+                self._conversation = None
+                await self._commands.new_conversation(chat_id)
             return
         self.status.handled += 1
         await self._bus.publish("telegram.message", {"kind": kind, "text": text[:500]})
@@ -282,9 +304,15 @@ class TelegramService:
             await self._bus.publish("telegram.rejected", {"sender": sender, "bouton": True})
             return
         decision, _, plan_id = str(query.get("data", "")).partition(":")
+        message = query.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
         answer = "C'est noté."
         try:
-            if decision == "ok":
+            if decision == "conv":
+                answer, resumed = await self._commands.resume(plan_id, chat_id)
+                if resumed is not None:
+                    self._conversation = (resumed, time.monotonic())
+            elif decision == "ok":
                 await self._executor.approve(plan_id, channel="telegram")
                 answer = "Validé : Jarvis s'y met."
             elif decision == "non":
@@ -298,8 +326,6 @@ class TelegramService:
             await self._call(
                 "answerCallbackQuery", callback_query_id=query["id"], text=answer[:190]
             )
-        message = query.get("message") or {}
-        chat_id = (message.get("chat") or {}).get("id")
         if chat_id is not None and message.get("message_id") is not None:
             with contextlib.suppress(ConnectionError):
                 await self._call(

@@ -222,7 +222,9 @@ class Services:
         orchestrator = await _assemble_agents(
             acts, core, router=router, db=db, bus=bus, tracer=tracer
         )
-        google, telegram = await _assemble_remote(acts, http, secrets, backend, bus, chat)
+        google, telegram = await _assemble_remote(
+            acts, http, secrets, backend, bus, chat, conversations
+        )
         mcp = await _assemble_mcp(acts, http=http, db=db, backend=backend, config=config, bus=bus)
         anticipation = _assemble_anticipation(
             chat, conversations, graph, db=db, bus=bus, embedder=embedder
