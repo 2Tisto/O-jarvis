@@ -73,6 +73,7 @@ class VoiceParts:
             replay: bool,
             follow_up: bool = False,
             timeout_s: float | None = None,
+            after_wake: bool = False,
         ) -> None: ...
 
         # Portées par Turns (turn.py) :
@@ -85,4 +86,5 @@ class VoiceParts:
             retried: bool,
             stream: SttStream | None = None,
             speculative_engine: str = "whisper",
+            after_wake: bool = False,
         ) -> None: ...

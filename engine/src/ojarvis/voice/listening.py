@@ -39,6 +39,8 @@ class _Listening:
     follow_up: bool = False
     #: Déjà relancé une fois après une transcription vide (« Hey Jarvis » … silence).
     retried: bool = False
+    #: L'écoute s'ouvre sur le mot de réveil : la fin de « Jarvis » peut être transcrite.
+    after_wake: bool = False
     #: Transcription en ligne : l'audio y part pendant la phrase.
     stream: SttStream | None = None
     #: Trames retenues pendant une courte pause (envoyées si la parole reprend).
@@ -94,7 +96,7 @@ class Listening(VoiceParts):
             self._bus.publish("voice.wake", {"score": round(score, 3), "verified": verified})
         )
         self._spawn(self._tts.warm_up())
-        self._start_listening(at, replay=True)
+        self._start_listening(at, replay=True, after_wake=True)
 
     def _recent_audio(self, seconds: float) -> Pcm:
         count = max(1, int(seconds / FRAME_S))
@@ -102,11 +104,17 @@ class Listening(VoiceParts):
         return np.concatenate([f.pcm for f in frames])
 
     def _start_listening(
-        self, at: float, *, replay: bool, follow_up: bool = False, timeout_s: float | None = None
+        self,
+        at: float,
+        *,
+        replay: bool,
+        follow_up: bool = False,
+        timeout_s: float | None = None,
+        after_wake: bool = False,
     ) -> None:
         self._vad.reset()
         self._endpointer.reset(at, timeout_s=timeout_s)
-        self._listening = _Listening(opened_at=at, follow_up=follow_up)
+        self._listening = _Listening(opened_at=at, follow_up=follow_up, after_wake=after_wake)
         self._barge_since = None
         self._set_state(VoiceState.LISTENING)
         if replay:
@@ -211,6 +219,7 @@ class Listening(VoiceParts):
                 retried=listening.retried,
                 stream=listening.stream,
                 speculative_engine=listening.speculative_engine,
+                after_wake=listening.after_wake,
             )
         )
 
