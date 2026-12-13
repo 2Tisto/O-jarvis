@@ -316,7 +316,12 @@ class TelegramService:
         record = await self._conversations.get(conversation_id)
         self._conversation = (record.id, time.monotonic())
         if chat_id is not None:
-            await self._send(chat_id, await self._recall(record.id))
+            # Le rappel est un plus : s'il ne part pas, la conversation est quand même
+            # reprise et le bouton reçoit sa réponse, au lieu de couper la boucle 30 s.
+            try:
+                await self._send(chat_id, await self._recall(record.id))
+            except ConnectionError as exc:
+                log.warning("telegram_recall_failed", error=type(exc).__name__)
         return f"Conversation reprise : « {record.title} »."
 
     async def _recall(self, conversation_id: str) -> str:

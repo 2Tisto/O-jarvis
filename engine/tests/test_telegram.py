@@ -344,6 +344,48 @@ def test_historique_button_resumes_the_conversation_and_recalls_it(
     )
 
 
+def test_a_history_button_still_answers_when_the_recall_cannot_be_sent(
+    client: TestClient,
+    services: Services,
+    telegram: FakeTelegram,
+    upstream: dict[str, Any],
+    llm: dict[str, FakeProvider],
+) -> None:
+    llm["deepseek"]._script = script_with([], final="Réponse.")
+    handle(client, services, message(ME, text="Première question"))
+    [first] = client.get("/v1/conversations").json()
+    handle(client, services, message(ME, text="/nouveau"))
+
+    def busy(request: httpx.Request) -> httpx.Response:
+        """Telegram refuse les envois (trop de messages) ; le reste passe."""
+        if request.url.path.endswith("/sendMessage"):
+            return httpx.Response(429, json={"ok": False, "description": "Too Many Requests"})
+        return telegram(request)
+
+    upstream["api.telegram.org"] = busy
+    # Aucune exception ne remonte : la boucle du bot ne se coupe pas 30 s.
+    handle(
+        client,
+        services,
+        {
+            "update_id": 10,
+            "callback_query": {
+                "id": "q10",
+                "from": {"id": ME},
+                "data": f"conv:{first['id']}",
+                "message": {"message_id": 43, "chat": {"id": ME}, "text": "Tes conversations"},
+            },
+        },
+    )
+    answers = [b["text"] for m, b in telegram.calls if m == "answerCallbackQuery"]
+    assert answers[-1].startswith("Conversation reprise")
+    assert any(m == "editMessageText" for m, _ in telegram.calls)
+
+    upstream["api.telegram.org"] = telegram
+    handle(client, services, message(ME, text="Et ensuite ?"))
+    assert user_texts(detail(client, first["id"])) == ["Première question", "Et ensuite ?"]
+
+
 def test_commands_and_history_buttons_are_for_the_allowed_user_only(
     client: TestClient, services: Services, telegram: FakeTelegram, llm: dict[str, FakeProvider]
 ) -> None:
