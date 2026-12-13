@@ -229,3 +229,155 @@ def test_errors_never_show_the_bot_token(
         portal(client).call(services.telegram._call, "getMe")
     assert TOKEN not in str(info.value)
     assert info.value.__cause__ is None
+
+
+def detail(client: TestClient, conversation_id: str) -> dict[str, Any]:
+    payload: dict[str, Any] = client.get(f"/v1/conversations/{conversation_id}").json()
+    return payload
+
+
+def user_texts(payload: dict[str, Any]) -> list[str]:
+    return [m["content"] for m in payload["messages"] if m["role"] == "user"]
+
+
+def test_nouveau_starts_a_new_conversation_on_the_next_message(
+    client: TestClient, services: Services, telegram: FakeTelegram, llm: dict[str, FakeProvider]
+) -> None:
+    llm["deepseek"]._script = script_with([], final="Réponse.")
+    handle(client, services, message(ME, text="Première question"))
+    [first] = client.get("/v1/conversations").json()
+
+    handle(client, services, message(ME, text="/nouveau"))
+    assert telegram.sent()[-1]["text"].startswith("Nouvelle conversation")
+    # La commande elle-même ne crée rien et n'entre dans aucune conversation.
+    assert len(client.get("/v1/conversations").json()) == 1
+    assert user_texts(detail(client, first["id"])) == ["Première question"]
+
+    handle(client, services, message(ME, text="Deuxième question"))
+    conversations = client.get("/v1/conversations").json()
+    assert len(conversations) == 2
+    assert conversations[0]["channel"] == "telegram"
+    assert user_texts(detail(client, conversations[0]["id"])) == ["Deuxième question"]
+    assert user_texts(detail(client, first["id"])) == ["Première question"]
+
+
+def test_clear_is_an_alias_of_nouveau(
+    client: TestClient, services: Services, telegram: FakeTelegram, llm: dict[str, FakeProvider]
+) -> None:
+    llm["deepseek"]._script = script_with([], final="Réponse.")
+    handle(client, services, message(ME, text="Première question"))
+    handle(client, services, message(ME, text="/clear@jarvis_test_bot"))
+    assert telegram.sent()[-1]["text"].startswith("Nouvelle conversation")
+    handle(client, services, message(ME, text="Autre chose"))
+    assert len(client.get("/v1/conversations").json()) == 2
+
+
+def test_historique_without_conversation_says_so(
+    client: TestClient, services: Services, telegram: FakeTelegram
+) -> None:
+    handle(client, services, message(ME, text="/historique"))
+    assert telegram.sent()[-1]["text"].startswith("Aucune conversation")
+
+
+def test_historique_lists_ten_conversations_as_buttons(
+    client: TestClient, services: Services, telegram: FakeTelegram
+) -> None:
+    for index in range(12):
+        portal(client).call(services.conversations.create, "telegram" if index % 2 else "app")
+    handle(client, services, message(ME, text="/historique"))
+    offer = telegram.sent()[-1]
+    buttons = [b for row in offer["reply_markup"]["inline_keyboard"] for b in row]
+    assert len(buttons) == 10
+    assert all(b["callback_data"].startswith("conv:") for b in buttons)
+    labels = " ".join(b["text"] for b in buttons)
+    assert "Telegram" in labels
+    assert "l'app" in labels
+
+
+def test_historique_button_resumes_the_conversation_and_recalls_it(
+    client: TestClient, services: Services, telegram: FakeTelegram, llm: dict[str, FakeProvider]
+) -> None:
+    llm["deepseek"]._script = script_with([], final="Réponse.")
+    handle(client, services, message(ME, text="Première question"))
+    [first] = client.get("/v1/conversations").json()
+    handle(client, services, message(ME, text="/nouveau"))
+    handle(client, services, message(ME, text="Autre sujet"))
+    assert len(client.get("/v1/conversations").json()) == 2
+
+    handle(client, services, message(ME, text="/historique"))
+    offer = telegram.sent()[-1]
+    button = next(
+        b
+        for row in offer["reply_markup"]["inline_keyboard"]
+        for b in row
+        if b["callback_data"] == f"conv:{first['id']}"
+    )
+    handle(
+        client,
+        services,
+        {
+            "update_id": 9,
+            "callback_query": {
+                "id": "q9",
+                "from": {"id": ME},
+                "data": button["callback_data"],
+                "message": {"message_id": 42, "chat": {"id": ME}, "text": offer["text"]},
+            },
+        },
+    )
+    answers = [b["text"] for m, b in telegram.calls if m == "answerCallbackQuery"]
+    assert answers[-1].startswith("Conversation reprise")
+    sent_texts = [m["text"] for m in telegram.sent()]
+    assert any("Toi : Première question" in text for text in sent_texts)
+    assert any("Jarvis : Réponse." in text for text in sent_texts)
+
+    before = len(llm["deepseek"].requests)
+    handle(client, services, message(ME, text="Et ensuite ?"))
+    # La réponse suivante continue la conversation reprise, sans en créer une autre,
+    # et le modèle reçoit bien son historique.
+    assert len(client.get("/v1/conversations").json()) == 2
+    assert user_texts(detail(client, first["id"])) == ["Première question", "Et ensuite ?"]
+    assert any(
+        "Première question" in m.content
+        for request, _model in llm["deepseek"].requests[before:]
+        for m in request.messages
+    )
+
+
+def test_commands_and_history_buttons_are_for_the_allowed_user_only(
+    client: TestClient, services: Services, telegram: FakeTelegram, llm: dict[str, FakeProvider]
+) -> None:
+    llm["deepseek"]._script = script_with([], final="Réponse.")
+    handle(client, services, message(ME, text="Première question"))
+    [first] = client.get("/v1/conversations").json()
+    sent_before = len(telegram.sent())
+
+    handle(client, services, message(STRANGER, text="/nouveau"))
+    handle(
+        client,
+        services,
+        {
+            "update_id": 10,
+            "callback_query": {
+                "id": "q10",
+                "from": {"id": STRANGER},
+                "data": f"conv:{first['id']}",
+                "message": {"message_id": 43, "chat": {"id": STRANGER}, "text": "Historique"},
+            },
+        },
+    )
+    assert len(telegram.sent()) == sent_before
+    assert services.telegram.status.rejected == 2
+
+    handle(client, services, message(ME, text="On continue"))
+    assert len(client.get("/v1/conversations").json()) == 1
+    assert user_texts(detail(client, first["id"])) == ["Première question", "On continue"]
+
+
+def test_commands_are_registered_in_the_telegram_menu(
+    client: TestClient, services: Services, telegram: FakeTelegram
+) -> None:
+    portal(client).call(services.telegram._register_commands)
+    [body] = [b for m, b in telegram.calls if m == "setMyCommands"]
+    assert [c["command"] for c in body["commands"]] == ["nouveau", "historique", "clear"]
+    assert all(c["description"] for c in body["commands"])
