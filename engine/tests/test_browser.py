@@ -249,6 +249,68 @@ def test_import_and_revoke_through_the_api(
     assert actions == ["navigateur.cookies_importes", "navigateur.cookies_revoques"]
 
 
+def test_several_domains_with_one_confirmation_then_revoke_one(
+    client: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = services.config.user_home
+    assert home is not None
+    make_profile(home)
+    monkeypatch.setattr("ojarvis.browser.service.safe_storage_password", lambda app: PASSWORD)
+    listed = client.get("/v1/browser/domains", params={"source": "chrome:Default"}).json()
+    assert listed == [
+        {"domain": "evilgithub.com", "count": 1, "sensitive": False},
+        {"domain": "github.com", "count": 3, "sensitive": True},
+        {"domain": "google.com", "count": 1, "sensitive": True},
+    ]
+    body = {"source": "chrome:Default", "domains": ["github.com", "google.com", "absent.org"]}
+    done = client.post("/v1/browser/cookies/batch", json=body)
+    assert done.status_code == 200, done.text
+    result = done.json()
+    assert [(g["domain"], g["count"]) for g in result["imported"]] == [
+        ("github.com", 3),
+        ("google.com", 1),
+    ]
+    assert result["failed"] == {"absent.org": "aucun cookie dans Google Chrome — Perso"}
+    assert result["level"] == 2
+    session = services.browser.session
+    assert session.uses_identity("https://github.com/")
+    assert session.uses_identity("https://mail.google.com/")
+    assert not session.uses_identity("https://evilgithub.com/")
+
+    # Révoquer un domaine ne touche pas les autres.
+    assert client.delete("/v1/browser/cookies/github.com").status_code == 204
+    assert not session.uses_identity("https://github.com/")
+    assert session.uses_identity("https://mail.google.com/")
+    grants = [g["domain"] for g in client.get("/v1/browser").json()["grants"]]
+    assert grants == ["google.com"]
+    journal = [(i["action"], i["level"]) for i in client.get("/v1/audit").json()["items"]]
+    assert journal.count(("navigateur.cookies_importes", 2)) == 2
+
+
+def test_every_domain_at_once_needs_a_double_confirmation(
+    client: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = services.config.user_home
+    assert home is not None
+    make_profile(home)
+    monkeypatch.setattr("ojarvis.browser.service.safe_storage_password", lambda app: PASSWORD)
+    every = ["evilgithub.com", "github.com", "google.com"]
+    body = {"source": "chrome:Default", "domains": every}
+    refused = client.post("/v1/browser/cookies/batch", json=body)
+    assert refused.status_code == 409
+    assert client.get("/v1/browser").json()["grants"] == []
+    done = client.post("/v1/browser/cookies/batch", json={**body, "double_confirm": True})
+    assert done.json()["level"] == 3
+    assert len(done.json()["imported"]) == 3
+    levels = {i["level"] for i in client.get("/v1/audit").json()["items"]}
+    assert levels == {3}
+
+    revoked = client.delete("/v1/browser/cookies").json()
+    assert revoked == {"revoked": every}
+    assert client.get("/v1/browser").json()["grants"] == []
+    assert not services.browser.session.uses_identity("https://github.com/")
+
+
 def test_a_login_keeps_only_the_chosen_domain(
     client: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
 ) -> None:

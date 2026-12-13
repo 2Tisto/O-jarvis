@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ojarvis.agent.executor import DoubleConfirmationRequiredError
 from ojarvis.agent.plans import PlanRecord
 from ojarvis.api.deps import ServicesDep
 from ojarvis.audit.journal import AuditRecord
@@ -244,6 +245,69 @@ async def import_cookies(body: ImportIn, services: ServicesDep) -> GrantOut:
     return GrantOut(
         domain=grant.domain, source=grant.source, imported_at=grant.imported_at, count=grant.count
     )
+
+
+class SiteOut(BaseModel):
+    domain: str
+    count: int
+    sensitive: bool
+
+
+@router.get("/browser/domains")
+async def browser_domains(
+    services: ServicesDep, source: Annotated[str, Query(min_length=3, max_length=80)]
+) -> list[SiteOut]:
+    """Les domaines d'un profil, pour en choisir plusieurs : noms et nombres, aucune valeur."""
+    return [
+        SiteOut(domain=d.domain, count=d.count, sensitive=d.sensitive)
+        for d in await services.browser.domains(source)
+    ]
+
+
+class ImportManyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(min_length=3, max_length=80)
+    domains: list[Annotated[str, Field(min_length=3, max_length=253)]] = Field(
+        min_length=1, max_length=500
+    )
+    double_confirm: bool = False
+
+
+class ImportManyOut(BaseModel):
+    imported: list[GrantOut]
+    failed: dict[str, str]
+    level: int
+
+
+@router.post("/browser/cookies/batch")
+async def import_many_cookies(body: ImportManyIn, services: ServicesDep) -> ImportManyOut:
+    """Plusieurs domaines en une validation : chacun est nommé dans ta confirmation.
+
+    Tous les domaines du profil d'un coup : niveau 3, double confirmation.
+    """
+    everything = await services.browser.covers_profile(body.source, body.domains)
+    if everything and not body.double_confirm:
+        raise DoubleConfirmationRequiredError(
+            "Importer tous les domaines de ce profil : confirme une seconde fois."
+        )
+    batch = await services.browser.import_many(
+        body.source, body.domains, level=3 if everything else 2
+    )
+    return ImportManyOut(
+        imported=[
+            GrantOut(domain=g.domain, source=g.source, imported_at=g.imported_at, count=g.count)
+            for g in batch.imported
+        ],
+        failed=batch.failed,
+        level=batch.level,
+    )
+
+
+@router.delete("/browser/cookies")
+async def revoke_all_cookies(services: ServicesDep) -> dict[str, list[str]]:
+    """Révoque toutes tes sessions d'un coup (chaque domaine est noté au journal)."""
+    return {"revoked": await services.browser.revoke_all()}
 
 
 @router.delete("/browser/cookies/{domain}", status_code=204)
