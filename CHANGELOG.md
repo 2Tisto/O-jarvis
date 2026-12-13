@@ -27,6 +27,9 @@ Format inspiré de « Keep a Changelog ». Le détail de chaque évolution est d
 - Une question que Jarvis a posée (« Tu as quitté Orange ? », « tout effacer ? ») survit à un redémarrage du moteur : elle est gardée avec la conversation.
 - Jarvis ne répond plus « je ne garde pas ton numéro de passeport » quand il le range à part : avant d'écrire, il sait ce que la mémoire fera du message (un secret n'est jamais gardé, une info personnelle est rangée à part).
 
+### Sécurité
+- Dépendances mises à jour après de nouvelles alertes : react-router 8.5.4 dans l'interface (déni de service, pollution de prototype) ; cookie 0.18.4, serde_json 1.0.157 et url 2.5.9 dans la coque Tauri.
+
 ## 1.4.0 — 2 novembre 2026
 
 ### Ajouté
