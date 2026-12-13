@@ -419,7 +419,7 @@ def test_commands_and_history_buttons_are_for_the_allowed_user_only(
 def test_commands_are_registered_in_the_telegram_menu(
     client: TestClient, services: Services, telegram: FakeTelegram
 ) -> None:
-    portal(client).call(services.telegram._register_commands)
+    portal(client).call(services.telegram._commands.register)
     [body] = [b for m, b in telegram.calls if m == "setMyCommands"]
     assert [c["command"] for c in body["commands"]] == ["nouveau", "historique", "clear"]
     assert all(c["description"] for c in body["commands"])

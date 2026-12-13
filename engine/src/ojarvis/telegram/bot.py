@@ -8,7 +8,8 @@
   l'app, où la double confirmation est possible.
 - `/nouveau` (alias `/clear`) : le message suivant démarre une nouvelle conversation,
   l'ancienne reste dans Historique. `/historique` liste les dernières conversations en
-  boutons ; un appui reprend celle choisie et rappelle ses derniers messages.
+  boutons ; un appui reprend celle choisie et rappelle ses derniers messages
+  (`commandes.py`).
 - Les rappels et résultats des automatisations te parviennent aussi ici.
 
 Le jeton du bot fait partie de l'adresse de l'API : aucune adresse n'est jamais écrite
@@ -29,12 +30,12 @@ import httpx
 from ojarvis.agent.executor import DoubleConfirmationRequiredError, PlanExecutor
 from ojarvis.agent.plans import PlanStore
 from ojarvis.chat.service import ChatService
-from ojarvis.conversations.store import ConversationRecord, ConversationStore
+from ojarvis.conversations.store import ConversationStore
 from ojarvis.core.errors import EngineError
 from ojarvis.core.logs import get_logger
-from ojarvis.core.text import plain_text
 from ojarvis.events.bus import EventBus
 from ojarvis.notifications import Notice, Notifier
+from ojarvis.telegram.commandes import NAMES, TelegramCommands, command_name
 from ojarvis.voice.stt import SttError
 from ojarvis.voice.stt_online import GroqTranscriber
 
@@ -46,18 +47,6 @@ MAX_MESSAGE = 4000
 #: Après ce silence, le message suivant ouvre une nouvelle conversation.
 CONVERSATION_IDLE_S = 2 * 3600
 IDLE_RETRY_S = 30.0
-#: Commandes du menu de Telegram (bouton « / » de l'application).
-COMMANDS: tuple[dict[str, str], ...] = (
-    {"command": "nouveau", "description": "Démarrer une nouvelle conversation"},
-    {"command": "historique", "description": "Reprendre une ancienne conversation"},
-    {"command": "clear", "description": "Démarrer une nouvelle conversation"},
-)
-#: Nombre de conversations proposées par `/historique`.
-HISTORY_LIMIT = 10
-#: Messages rappelés quand une conversation est reprise depuis Telegram.
-RECALL_LIMIT = 6
-PREVIEW_CHARS = 300
-_CHANNELS_FR = {"telegram": "Telegram", "app": "l'app"}
 
 
 @dataclass
@@ -73,25 +62,6 @@ class TelegramStatus:
 def _chunks(text: str) -> list[str]:
     text = text.strip() or "…"
     return [text[i : i + MAX_MESSAGE] for i in range(0, len(text), MAX_MESSAGE)]
-
-
-def _command_name(text: str) -> str | None:
-    """Le nom d'une commande tapée (`/nouveau`, `/clear@MonBot …`), ou None."""
-    if not text.startswith("/"):
-        return None
-    name = text.split(None, 1)[0][1:].split("@", 1)[0].strip().lower()
-    return name or None
-
-
-def _preview(text: str) -> str:
-    flat = plain_text(text)
-    return flat if len(flat) <= PREVIEW_CHARS else flat[: PREVIEW_CHARS - 1] + "…"
-
-
-def _history_label(record: ConversationRecord) -> str:
-    title = " ".join(record.title.split())[:40] or "Sans titre"
-    day = record.updated_at.astimezone().strftime("%d/%m %H:%M")
-    return f"{title} · {day} · {_CHANNELS_FR.get(record.channel, record.channel)}"
 
 
 class TelegramService:
@@ -113,8 +83,8 @@ class TelegramService:
         self._secret = secret
         self._chat = chat
         #: Sans injection explicite, on retrouve le store du service de chat.
-        self._conversations: ConversationStore | None = conversations or getattr(
-            chat, "_conversations", None
+        self._commands = TelegramCommands(
+            conversations or getattr(chat, "_conversations", None), self._call, self._send
         )
         self._plans = plans
         self._executor = executor
@@ -164,14 +134,6 @@ class TelegramService:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
 
-    async def _register_commands(self) -> None:
-        """Les commandes du bot dans le menu de Telegram. Un échec ne coupe pas la
-        boucle : on réessaiera à la prochaine reconnexion."""
-        try:
-            await self._call("setMyCommands", commands=list(COMMANDS))
-        except ConnectionError:
-            log.warning("telegram_commands_failed")
-
     async def _loop(self) -> None:
         while True:
             if not (self._token() and self._allowed() is not None):
@@ -186,7 +148,7 @@ class TelegramService:
                     self.status.bot = str(me.get("username", ""))
                     self.status.last_error = None
                     log.info("telegram_connected", bot=self.status.bot)
-                    await self._register_commands()
+                    await self._commands.register()
                 updates = await self._call(
                     "getUpdates",
                     offset=self._offset,
@@ -229,14 +191,15 @@ class TelegramService:
         if not text:
             await self._send(chat_id, "Je comprends le texte et les messages vocaux.")
             return
-        command = _command_name(text)
-        if command in ("nouveau", "clear", "historique"):
+        command = command_name(text)
+        if command in NAMES:
             self.status.handled += 1
             await self._bus.publish("telegram.command", {"command": command})
             if command == "historique":
-                await self._on_history(chat_id)
+                await self._commands.history(chat_id)
             else:
-                await self._on_new_conversation(chat_id)
+                self._conversation = None
+                await self._commands.new_conversation(chat_id)
             return
         self.status.handled += 1
         await self._bus.publish("telegram.message", {"kind": kind, "text": text[:500]})
@@ -271,71 +234,6 @@ class TelegramService:
             return ""
         await self._send(chat_id, f"🎙️ « {text} »")
         return text
-
-    # ------------------------------------------------------------------ commandes
-
-    async def _on_new_conversation(self, chat_id: int) -> None:
-        """`/nouveau` et `/clear` : la suivante repart de zéro, l'ancienne reste."""
-        self._conversation = None
-        await self._send(
-            chat_id,
-            "Nouvelle conversation : envoie ton prochain message pour repartir de zéro. "
-            "L'ancienne reste dans Historique, dans l'app.",
-        )
-
-    async def _on_history(self, chat_id: int) -> None:
-        """`/historique` : les dernières conversations en boutons."""
-        if self._conversations is None:
-            await self._send(
-                chat_id, "Je ne peux pas consulter l'historique depuis Telegram pour le moment."
-            )
-            return
-        rows = await self._conversations.recent(limit=HISTORY_LIMIT)
-        if not rows:
-            await self._send(
-                chat_id, "Aucune conversation pour l'instant. Envoie-moi un message pour démarrer."
-            )
-            return
-        await self._call(
-            "sendMessage",
-            chat_id=chat_id,
-            text="Tes dernières conversations — touche celle que tu veux reprendre :",
-            reply_markup={
-                "inline_keyboard": [
-                    [{"text": _history_label(row), "callback_data": f"conv:{row.id}"}]
-                    for row in rows
-                ]
-            },
-        )
-
-    async def _resume(self, conversation_id: str, chat_id: int | None) -> str:
-        """Un bouton d'historique : cette conversation devient la conversation courante,
-        et ses derniers messages sont rappelés. Lève `NotFoundError` si elle a disparu."""
-        if self._conversations is None:
-            return "Je ne peux pas consulter l'historique depuis Telegram pour le moment."
-        record = await self._conversations.get(conversation_id)
-        self._conversation = (record.id, time.monotonic())
-        if chat_id is not None:
-            # Le rappel est un plus : s'il ne part pas, la conversation est quand même
-            # reprise et le bouton reçoit sa réponse, au lieu de couper la boucle 30 s.
-            try:
-                await self._send(chat_id, await self._recall(record.id))
-            except ConnectionError as exc:
-                log.warning("telegram_recall_failed", error=type(exc).__name__)
-        return f"Conversation reprise : « {record.title} »."
-
-    async def _recall(self, conversation_id: str) -> str:
-        if self._conversations is None:
-            return "Conversation reprise."
-        rows = await self._conversations.messages(conversation_id, limit=RECALL_LIMIT)
-        lines = [
-            f"{'Toi' if row.role == 'user' else 'Jarvis'} : {_preview(row.content)}"
-            for row in rows
-            if row.role in ("user", "assistant") and row.content.strip()
-        ]
-        if not lines:
-            return "Conversation reprise, mais elle ne contient encore aucun message."
-        return "Tes derniers messages dans cette conversation :\n\n" + "\n\n".join(lines)
 
     def _conversation_id(self) -> str | None:
         if self._conversation is None:
@@ -411,7 +309,9 @@ class TelegramService:
         answer = "C'est noté."
         try:
             if decision == "conv":
-                answer = await self._resume(plan_id, chat_id)
+                answer, resumed = await self._commands.resume(plan_id, chat_id)
+                if resumed is not None:
+                    self._conversation = (resumed, time.monotonic())
             elif decision == "ok":
                 await self._executor.approve(plan_id, channel="telegram")
                 answer = "Validé : Jarvis s'y met."
