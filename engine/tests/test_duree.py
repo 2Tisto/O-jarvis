@@ -164,17 +164,24 @@ def decideurs() -> Decideurs:
     )
 
 
-FAITS: dict[str, Any] = {
-    "faits": [
-        {"type": "preference", "contenu": "L'utilisateur est végétarien.", "confiance": 0.9},
-        {
-            "type": "fait",
-            "contenu": "L'utilisateur a rendez-vous chez le dentiste le jeudi 12 novembre 2026.",
-            "confiance": 0.9,
-            "date": "2026-11-12",
-        },
-    ]
-}
+RENDEZ_VOUS = "L'utilisateur a rendez-vous chez le dentiste jeudi."
+
+
+def prochain_jeudi() -> date:
+    """Un jeudi à venir, quel que soit le jour du test : une date écrite en dur finit par
+    passer, et passée depuis plus d'une semaine, elle rend le souvenir durable."""
+    aujourd_hui = utc_now().date()
+    return aujourd_hui + timedelta(days=(3 - aujourd_hui.weekday()) % 7 or 7)
+
+
+def faits(jeudi: date) -> dict[str, Any]:
+    """Ce que rend le modèle d'extraction : un fait durable, et un rendez-vous au jour dit."""
+    return {
+        "faits": [
+            {"type": "preference", "contenu": "L'utilisateur est végétarien.", "confiance": 0.9},
+            {"type": "fait", "contenu": RENDEZ_VOUS, "confiance": 0.9, "date": jeudi.isoformat()},
+        ]
+    }
 
 
 def test_each_learned_fact_gets_its_own_duration(
@@ -182,11 +189,12 @@ def test_each_learned_fact_gets_its_own_duration(
 ) -> None:
     services.chat._systeme1 = Systeme1(RendezVous(), decideurs())
     consignes: list[str] = []
+    jeudi = prochain_jeudi()
 
     def script(request: LLMRequest) -> FakeReply:
         if request.tools and request.tools[0].name == TOOL_NAME:
             consignes.extend(m.content for m in request.messages if "Échange :" in m.content)
-            return FakeReply(tool_calls=[ToolCall("m", TOOL_NAME, FAITS)])
+            return FakeReply(tool_calls=[ToolCall("m", TOOL_NAME, faits(jeudi))])
         if "titre" in request.messages[0].content:
             return FakeReply(text="Dentiste")
         return FakeReply(text="Noté.")
@@ -200,7 +208,7 @@ def test_each_learned_fact_gets_its_own_duration(
     assert consignes[0].startswith("Nous sommes le ")  # pour qu'il calcule « jeudi »
     souvenirs = {m["content"]: m for m in client.get("/v1/memory").json()}
     vegetarien = souvenirs["L'utilisateur est végétarien."]
-    dentiste = souvenirs["L'utilisateur a rendez-vous chez le dentiste le jeudi 12 novembre 2026."]
+    dentiste = souvenirs[RENDEZ_VOUS]
     assert vegetarien["expires_at"] is None
     assert dentiste["expires_at"] is not None
-    assert dentiste["event_date"] == "2026-11-12"
+    assert dentiste["event_date"] == jeudi.isoformat()
