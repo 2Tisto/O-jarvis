@@ -40,6 +40,9 @@ class Preferences(BaseModel):
     relay_model: str = Field(default="meta/muse-wonder-1.0", max_length=120)
     #: Apprendre de la conversation (faits et préférences extraits automatiquement).
     learn_from_conversations: bool = True
+    #: Tes consignes pour Jarvis (« réponds court, une idée à la fois ») : envoyées au modèle à
+    #: chaque message, jamais comparées, oubliées ni réécrites par la mémoire.
+    consignes: str = Field(default="", max_length=4000)
     #: Voix : « Hey Jarvis », écoute, réponse parlée. Désactivable sans toucher au chat.
     voice_enabled: bool = True
     #: Noms PipeWire (« alsa_input.pci-… ») : ils sont passés à pactl, d'où un jeu de

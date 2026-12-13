@@ -15,7 +15,7 @@ from ojarvis.core.errors import InvalidInputError, NotFoundError
 from ojarvis.core.logs import get_logger
 from ojarvis.core.text import plain_text
 from ojarvis.db.engine import Database
-from ojarvis.db.models import ChatMessage, Conversation
+from ojarvis.db.models import ChatMessage, Conversation, Embedding
 from ojarvis.memory.embeddings import Embedder
 from ojarvis.memory.store import fts_query
 from ojarvis.memory.vectors import VectorIndex
@@ -269,6 +269,66 @@ class ConversationStore:
 
         return await self._db.run(write)
 
+    async def summary(self, conversation_id: str) -> tuple[str, int] | None:
+        """Le résumé de la conversation et le dernier message qu'il couvre, s'il y en a un."""
+
+        def read(session: Session) -> tuple[str, int] | None:
+            c = session.get(Conversation, conversation_id)
+            if c is None or not c.summary or c.summary_upto is None:
+                return None
+            return c.summary, c.summary_upto
+
+        return await self._db.run(read)
+
+    async def set_summary(self, conversation_id: str, summary: str, upto: int) -> None:
+        def write(session: Session) -> None:
+            c = session.get(Conversation, conversation_id)
+            if c is None:
+                raise NotFoundError("Conversation introuvable.")
+            c.summary = summary
+            c.summary_upto = upto
+
+        await self._db.run(write)
+
+    async def attente(self, conversation_id: str) -> tuple[int, str] | None:
+        """Le souvenir sur lequel une question est posée, et la réponse qui la contient."""
+
+        def read(session: Session) -> tuple[int, str] | None:
+            c = session.get(Conversation, conversation_id)
+            if c is None or c.attente_souvenir is None:
+                return None
+            return c.attente_souvenir, c.attente_question or ""
+
+        return await self._db.run(read)
+
+    async def set_attente(
+        self, conversation_id: str, souvenir: int | None, question: str = ""
+    ) -> None:
+        """`souvenir` None : plus de question en attente."""
+
+        def write(session: Session) -> None:
+            c = session.get(Conversation, conversation_id)
+            if c is not None:
+                c.attente_souvenir = souvenir
+                c.attente_question = question if souvenir is not None else None
+
+        await self._db.run(write)
+
+    async def oubli_attendu(self, conversation_id: str) -> bool:
+        def read(session: Session) -> bool:
+            c = session.get(Conversation, conversation_id)
+            return c is not None and c.oubli_attendu
+
+        return await self._db.run(read)
+
+    async def set_oubli_attendu(self, conversation_id: str, attendu: bool) -> None:
+        def write(session: Session) -> None:
+            c = session.get(Conversation, conversation_id)
+            if c is not None:
+                c.oubli_attendu = attendu
+
+        await self._db.run(write)
+
     async def messages(self, conversation_id: str, *, limit: int = 200) -> list[MessageRecord]:
         def read(session: Session) -> list[MessageRecord]:
             rows = session.scalars(
@@ -281,15 +341,55 @@ class ConversationStore:
 
         return await self._db.run(read)
 
-    async def index_exchange(self, user: MessageRecord, assistant: MessageRecord) -> None:
-        """Vectorise un échange (question + réponse) pour le retrouver plus tard par le sens."""
+    async def index_exchange(self, user: MessageRecord, assistant: MessageRecord) -> bool:
+        """Vectorise un échange (question + réponse) pour le retrouver plus tard par le sens.
+        Faux si le modèle de sens n'est pas prêt."""
         passage = f"{user.content}\n{assistant.content}"[:2000]
         try:
             vector = (await self._embedder.embed([passage], "passage"))[0]
         except Exception:
             log.warning("message_embedding_unavailable")
-            return
+            return False
         await self.index.upsert(user.id, vector)
+        return True
+
+    async def index_missing(self) -> int:
+        """Les échanges passés sans vecteur pour ce modèle (le modèle de sens a changé) le
+        reçoivent, du plus récent au plus ancien. Rend le nombre d'échanges indexés ; s'arrête
+        si le modèle n'est pas prêt (la suite se fera au prochain démarrage)."""
+
+        def missing(session: Session) -> list[tuple[MessageRecord, MessageRecord]]:
+            indexed = select(Embedding.owner_id).where(
+                Embedding.owner_type == self.index.owner_type,
+                Embedding.model == self.index.model_id,
+            )
+            asked = session.scalars(
+                select(ChatMessage)
+                .where(ChatMessage.role == "user", ChatMessage.id.not_in(indexed))
+                .order_by(ChatMessage.id.desc())
+            ).all()
+            pairs = []
+            for user in asked:
+                reply = session.scalar(
+                    select(ChatMessage)
+                    .where(
+                        ChatMessage.conversation_id == user.conversation_id,
+                        ChatMessage.id > user.id,
+                        ChatMessage.role == "assistant",
+                    )
+                    .order_by(ChatMessage.id)
+                    .limit(1)
+                )
+                if reply is not None and reply.status == "ok" and reply.content:
+                    pairs.append((MessageRecord.of(user), MessageRecord.of(reply)))
+            return pairs
+
+        done = 0
+        for user, reply in await self._db.run(missing):
+            if not await self.index_exchange(user, reply):
+                break
+            done += 1
+        return done
 
     async def index_request(self, message: MessageRecord) -> None:
         try:

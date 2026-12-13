@@ -11,14 +11,26 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, tzinfo
+from datetime import date, datetime, tzinfo
 
 from ojarvis.context.language import ENGLISH_HINT, english_requested
 from ojarvis.conversations.store import ConversationStore, MessageRecord
 from ojarvis.core.clock import local_timezone, utc_now
+from ojarvis.core.errors import NotFoundError
 from ojarvis.llm.types import Message
+from ojarvis.memory.calibration import CALIBRATIONS, calibration
 from ojarvis.memory.graph import GraphStore
 from ojarvis.memory.store import MemoryHit, MemoryRecord, MemoryStore
+from ojarvis.systeme1 import oubli
+from ojarvis.systeme1 import sensible as sensibles
+from ojarvis.systeme1.decideurs import Choix, Systeme1
+from ojarvis.systeme1.doutes import Attente, consignes, examiner
+from ojarvis.systeme1.plus_fort import PlusFort, proposer
+from ojarvis.systeme1.rappel import rappel
+
+#: Seuil de pertinence par modèle de sens, pour les extensions qui le lisent ici (O-jarvis
+#: Shell) ; la source est `ojarvis.memory.calibration`.
+RELEVANCE_FLOOR = {name: c.relevance_floor for name, c in CALIBRATIONS.items()}
 
 #: Budget total du contexte (hors réponse), en jetons, par canal.
 #: Une question qui parle du PC : la carte de la machine entre dans le contexte.
@@ -38,8 +50,6 @@ BUDGETS = {
 #: Part maximale de chaque section dans le budget restant après le système.
 MEMORY_SHARE = 0.35
 RECALL_SHARE = 0.15
-#: Similarité minimale (embeddings e5) pour qu'un souvenir trouvé par le sens soit utile.
-RELEVANCE_FLOOR = {"e5s": 0.80, "hash": 0.2}
 
 PERSONA = (
     "Tu es Jarvis, l'assistant personnel qui tourne sur l'ordinateur de l'utilisateur. "
@@ -115,6 +125,19 @@ def french_now(moment: datetime, tz: tzinfo) -> str:
     )
 
 
+def quand(jour: date, aujourd_hui: date) -> str:
+    """Le jour d'un souvenir daté, vu d'aujourd'hui : « passé » pour qu'il dise « tu as eu »."""
+    ecart = (jour - aujourd_hui).days
+    nom = f"{_DAYS[jour.weekday()]} {jour.day} {_MONTHS[jour.month - 1]} {jour.year}"
+    if ecart < 0:
+        return f"{nom}, passé"
+    if ecart == 0:
+        return f"{nom}, aujourd'hui"
+    if ecart == 1:
+        return f"{nom}, demain"
+    return f"{nom}, dans {ecart} jours"
+
+
 @dataclass(slots=True)
 class ContextItem:
     kind: str  # systeme | profil | fait | preference | souvenir | historique
@@ -144,6 +167,8 @@ class BuiltContext:
     budget: int
     used: int
     memory_ids: list[int] = field(default_factory=list)
+    #: Une tâche lourde, et un modèle plus fort disponible : l'app propose de refaire.
+    plus_fort: PlusFort | None = None
 
     def summary(self) -> dict[str, object]:
         return {
@@ -180,23 +205,25 @@ class ContextEngine:
         clock: Callable[[], datetime] = utc_now,
         timezone: Callable[[], tzinfo] = local_timezone,
         graph: GraphStore | None = None,
+        systeme1: Systeme1 | None = None,
     ) -> None:
+        self.systeme1 = systeme1
+        #: Les consignes de l'utilisateur pour Jarvis (Réglages), branchées par l'assemblage.
+        self.consignes: Callable[[], str] | None = None
+        #: Le modèle plus fort disponible, s'il y en a un (branché par l'assemblage du moteur).
+        self.plus_fort: Callable[[], PlusFort | None] | None = None
         self._memory = memory
         self._conversations = conversations
         self._graph = graph
-        self._floor = RELEVANCE_FLOOR.get(embedder_id, 0.5)
+        self._floor = calibration(embedder_id).relevance_floor
         self._clock = clock
         self._timezone = timezone
 
     def system_text(self, channel: str) -> str:
-        return "\n\n".join(
-            [
-                PERSONA,
-                RULES,
-                STYLE.get(channel, STYLE["app"]),
-                french_now(self._clock(), self._timezone()),
-            ]
-        )
+        parts = [PERSONA, RULES, STYLE.get(channel, STYLE["app"])]
+        if self.consignes is not None and (consignes := self.consignes().strip()):
+            parts.append(f"Consignes de l'utilisateur pour toi, à suivre toujours :\n{consignes}")
+        return "\n\n".join([*parts, french_now(self._clock(), self._timezone())])
 
     async def build(
         self,
@@ -212,13 +239,32 @@ class ContextEngine:
         asked = [user_text, *(r.content for r in reversed(history) if r.role == "user")]
         if english_requested(asked):
             system = f"{system}\n\n{ENGLISH_HINT}"
+        decisions = await self._lire(user_text)
+        attendue = await self._conversations.oubli_attendu(conversation_id)
+        lignes = oubli.consignes(
+            oubli.demande_oubli(decisions, user_text),
+            confirmation=oubli.confirme(user_text) if attendue else None,
+            texte=user_text,
+        )
+        lignes += sensibles.consignes(decisions, user_text)
+        lignes += await self._doutes(conversation_id, user_text)
+        if lignes:
+            system = "\n\n".join([system, *lignes])
+        if resume := await self._conversations.summary(conversation_id):
+            system = (
+                f"{system}\n\nRésumé de cette conversation jusqu'ici (les anciens messages "
+                f"peuvent ne plus figurer plus bas) :\n{resume[0]}"
+            )
         base = ContextItem("systeme", None, system, 10.0, estimate_tokens(system), True, "toujours")
         question_tokens = estimate_tokens(user_text)
         remaining = max(total - base.tokens - question_tokens, 0)
 
-        memory_items = await self._memory_section(user_text, channel)
+        quoi = rappel(decisions)
+        memory_items, found = await self._memory_section(user_text, channel, sur_toi=quoi.sur_toi)
         memory_used = _select(memory_items, int(remaining * MEMORY_SHARE))
-        recall_items = await self._recall_section(user_text, conversation_id)
+        recall_items = []
+        if quoi.bibliotheque or (quoi.secours and not found):
+            recall_items = await self._recall_section(user_text, conversation_id)
         recall_used = _select(recall_items, int(remaining * RECALL_SHARE))
         history_items, history_used = self._history_section(
             history, remaining - memory_used - recall_used
@@ -240,31 +286,94 @@ class ContextEngine:
             budget=total,
             used=base.tokens + question_tokens + memory_used + recall_used + history_used,
             memory_ids=[int(i.ref) for i in kept_memory if i.ref],
+            plus_fort=self.plus_fort() if self.plus_fort and proposer(decisions) else None,
         )
 
-    async def _memory_section(self, user_text: str, channel: str) -> list[ContextItem]:
+    async def _lire(self, user_text: str) -> dict[str, Choix] | None:
+        """Les décisions du Système 1 sur le message ; None sans lui (tout comme avant)."""
+        if self.systeme1 is None or not self.systeme1.actif:
+            return None
+        return await self.systeme1.lire(user_text)
+
+    async def _doutes(self, conversation_id: str, user_text: str) -> list[str]:
+        """Le Système 1 : un doute sur un souvenir, ou sur ce que dit l'utilisateur, se lève
+        en posant la question dans la réponse ; une seule question attendue à la fois."""
+        if self.systeme1 is None or not self.systeme1.actif:
+            return []
+        hits = await self._memory.search(user_text, k=4)
+        doute = await examiner(self.systeme1, user_text, hits, self._floor)
+        poser = await self.attente(conversation_id) is None
+        if poser and doute.maj == "demander" and doute.souvenir is not None:
+            await self.noter_attente(conversation_id, Attente(doute.souvenir))
+        return consignes(doute, poser=poser)
+
+    async def attente(self, conversation_id: str) -> Attente | None:
+        """La question posée sur un souvenir dans cette conversation, dont la réponse est
+        attendue (lue et retirée par l'apprentissage, `ojarvis.chat.learning`). Gardée avec la
+        conversation, elle survit à un redémarrage ; un souvenir effacé entre-temps l'annule."""
+        en_cours = await self._conversations.attente(conversation_id)
+        if en_cours is None:
+            return None
+        souvenir, question = en_cours
+        try:
+            return Attente(await self._memory.get(souvenir), question)
+        except NotFoundError:
+            await self._conversations.set_attente(conversation_id, None)
+            return None
+
+    async def noter_attente(self, conversation_id: str, attente: Attente | None) -> None:
+        """`attente` None : la question est tranchée."""
+        if attente is None:
+            await self._conversations.set_attente(conversation_id, None)
+        else:
+            await self._conversations.set_attente(
+                conversation_id, attente.souvenir.id, attente.question
+            )
+
+    async def _memory_section(
+        self, user_text: str, channel: str, *, sur_toi: bool = True
+    ) -> tuple[list[ContextItem], bool]:
         """Profil (toujours candidat), la carte de la machine en mode shell ou quand la
-        question parle du PC, puis souvenirs trouvés par le sens ou les mots."""
+        question parle du PC, puis souvenirs trouvés par le sens ou les mots. Rend aussi si
+        la recherche a trouvé un souvenir pertinent.
+
+        Un souvenir personnel (santé, argent, adresse…) n'est jamais candidat d'office, sauf
+        épinglé : seulement quand la recherche le trouve pertinent pour la question. Quand la
+        réponse ne dépend pas de l'utilisateur (`sur_toi` faux), seul ce qu'il a épinglé part,
+        et la carte de la machine en mode shell."""
         found: dict[int, ContextItem] = {}
         for profile in await self._memory.items(kind="profil", limit=12):
+            if (profile.personnel or not sur_toi) and not profile.pinned:
+                continue
             found[profile.id] = self._memory_item(profile, 1.0 + (0.1 if profile.pinned else 0))
-        if channel == "shell" or ABOUT_THE_MACHINE.search(user_text):
+        if channel == "shell" or (sur_toi and ABOUT_THE_MACHINE.search(user_text)):
             # De quoi répondre à « mon PC rame » sans tout remesurer.
             for record in await self._memory.items(kind="machine", limit=12):
                 found[record.id] = self._memory_item(record, 1.0)
+        if not sur_toi:
+            return list(found.values()), False
+        searched = False
         for hit in await self._memory.search(user_text, k=12):
-            if hit.record.id in found or hit.record.kind == "impasse":
+            if hit.record.id in found:
+                # Déjà là (le profil) : la mémoire a tout de même trouvé de quoi répondre.
+                searched = searched or hit.via != "sens" or hit.score >= self._floor
+                continue
+            if hit.record.kind == "impasse":
                 continue  # une impasse est consultée au bon moment, jamais injectée d'office
             item = self._memory_item(hit.record, hit.score)
             if hit.via == "sens" and hit.score < self._floor:
                 item.reason = "trop peu pertinent"
+            elif hit.record.personnel and (hit.via == "mots" or hit.score < self._floor):
+                # Un mot en commun (« pour », « mon ») ne suffit pas à parler de sa santé.
+                item.reason = "personnel, hors de la question"
+            searched = searched or not item.reason
             found[hit.record.id] = item
         items = list(found.values())
         if self._graph is not None:
             # Les personnes et projets cités dans la question, avec ce qui les relie.
             for line in await self._graph.about(user_text):
                 items.append(ContextItem("graphe", None, line, 0.9, estimate_tokens(line) + 3))
-        return items
+        return items, searched
 
     async def _recall_section(self, user_text: str, conversation_id: str) -> list[ContextItem]:
         """Échanges d'autres conversations, retrouvés par le sens."""
@@ -326,11 +435,13 @@ class ContextEngine:
         lines.append("</memoire>")
         return f"{system}\n\n" + "\n".join(lines)
 
-    @staticmethod
-    def _memory_item(record: MemoryRecord, score: float) -> ContextItem:
-        return ContextItem(
-            record.kind, str(record.id), record.content, score, estimate_tokens(record.content) + 3
-        )
+    def _memory_item(self, record: MemoryRecord, score: float) -> ContextItem:
+        text = record.content
+        if record.event_date is not None:
+            # La date, c'est le code qui la tient : le modèle n'a pas à la recompter.
+            today = self._clock().astimezone(self._timezone()).date()
+            text = f"{text} ({quand(record.event_date, today)})"
+        return ContextItem(record.kind, str(record.id), text, score, estimate_tokens(text) + 3)
 
 
 __all__ = ["BuiltContext", "ContextEngine", "ContextItem", "MemoryHit", "estimate_tokens"]

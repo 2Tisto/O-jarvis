@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint
+from sqlalchemy import (
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ojarvis.db.base import Base
@@ -93,6 +102,16 @@ class Conversation(Base):
     created_at: Mapped[datetime]
     updated_at: Mapped[datetime]
     archived: Mapped[bool] = mapped_column(default=False)
+    #: Le résumé des messages jusqu'à `summary_upto` (compris), pour quand ils ne tiennent
+    #: plus dans le contexte ; refait au changement de sujet ou quand la conversation s'allonge.
+    summary: Mapped[str | None] = mapped_column(Text)
+    summary_upto: Mapped[int | None]
+    #: Le souvenir sur lequel Jarvis a posé une question, et sa réponse qui la contenait (vide
+    #: tant qu'elle n'est pas écrite) : le message suivant tranche.
+    attente_souvenir: Mapped[int | None]
+    attente_question: Mapped[str | None] = mapped_column(Text)
+    #: Jarvis a demandé s'il doit tout oublier : le message suivant confirme ou annule.
+    oubli_attendu: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class ChatMessage(Base):
@@ -134,6 +153,12 @@ class MemoryItem(Base):
     updated_at: Mapped[datetime]
     last_used_at: Mapped[datetime | None]
     use_count: Mapped[int] = mapped_column(default=0)
+    #: Santé, argent, adresse… : envoyé au modèle seulement quand la question en parle.
+    personnel: Mapped[bool] = mapped_column(default=False, server_default=false())
+    #: Le jour dont parle le souvenir (rendez-vous, voyage…), gardé par le code, pas le modèle.
+    event_date: Mapped[date | None]
+    #: Un souvenir de quelques jours s'efface seul passé ce moment (jamais s'il est épinglé).
+    expires_at: Mapped[datetime | None]
 
 
 class Embedding(Base):

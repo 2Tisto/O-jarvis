@@ -22,13 +22,14 @@
 
 ## Moteur Python
 
+- **Système 1 : une régression logistique par décision sur le vecteur EmbeddingGemma du message** (10/11/2026) — appris sur 7 100 phrases inventées (`laya/`) : 94 % de bonnes réponses sur 590 phrases de test jamais vues, 88 % sur celles écrites à la main, en une milliseconde, sans autre lecture du message que celle de la mémoire. Laya Multilingual (322M) affiné sur Kaggle faisait 95 % et 90 %, mais relisait le message pour chaque question : 6,8 s par message sur un i5 de 2015, 1,5 Go de mémoire ; gardé en réserve. Les poids ne valent que pour EmbeddingGemma 2 : avec un autre modèle (le hachage des tests), le Système 1 se tait et Jarvis fait comme avant.
 - **Python 3.12 géré par uv** — faster-whisper et onnxruntime ne sont pas fiables sur le Python 3.14 du système.
 - **Qualité** : ruff (lint + format), mypy strict, pytest, couverture ≥ 80 % sur le métier.
 - **SQLite unique (mode WAL) avec SQLAlchemy 2 et Alembic** — un seul fichier pour le relationnel, les vecteurs et le graphe. Migrations versionnées dès le premier schéma, lancées une seule fois au démarrage du moteur (leçon de l'ancien : course entre deux processus).
 - **Vecteurs : extension `sqlite-vec`** — maintenue, dans la même base, mêmes transactions. Repli automatique en recherche brute NumPy si l'extension ne charge pas.
 - **Graphe : tables `entities` et `relations` dans SQLite, requêtes récursives** — Kùzu, la base graphe embarquée la plus connue, est archivée depuis 2025.
 - **Recherche plein texte : FTS5** — combinée aux vecteurs pour une recherche hybride.
-- **Embeddings locaux : `multilingual-e5-small` en ONNX quantifié** — bon en français, ~120 Mo, tourne sur ce CPU sans PyTorch.
+- **Embeddings locaux : EmbeddingGemma 2, partie texte, en ONNX q4** (10/11/2026, à la place de `multilingual-e5-small`) — banc d'essai en français sur un i5 de 2015 (21 questions, 20 souvenirs inventés) : 18/21 bonnes réponses en tête contre 12/21 pour e5, 110 ms par question, 470 Mo de mémoire vive, 207 Mo à télécharger ; Qwen3-Embedding 0.6B : 17/21 mais 1,3 Go. e5 lisait 256 jetons au plus, notait tout entre 0,7 et 1, et un long texte arrivait en tête de presque toutes les recherches. Utilisé quel que soit le profil, « Tout Meta » compris (le hachage de mots qu'il y utilisait : 6/21). Tourne sur le CPU sans PyTorch. Les seuils qui dépendent du modèle (pertinence, doublon, demande répétée, poids des mots) sont mesurés pour lui et réunis dans `ojarvis.memory.calibration`.
 - **Bus d'événements maison, asynchrone, dans le processus** — une centaine de lignes, typé, testable ; chaque événement est aussi écrit en base pour les automatisations et les traces.
 - **Workflows : machine à états persistée en base** — une chaîne reprend à la dernière étape terminée après un crash. Pas de file externe.
 - **Pas de LangChain** — adaptateurs fins écrits ici avec les SDK officiels `openai` (DeepSeek, OpenRouter, OpenAI, Ollama via leur API compatible) et `anthropic`. Plus simple à lire et à tester.

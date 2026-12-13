@@ -56,7 +56,7 @@ from ojarvis.llm.providers.base import Provider
 from ojarvis.llm.providers.fake import FakeProvider, e2e_script
 from ojarvis.llm.providers.registry import OllamaProvider, build_providers, discover_openrouter_free
 from ojarvis.llm.router import ModelRouter
-from ojarvis.memory.embeddings import E5Embedder, Embedder, HashEmbedder
+from ojarvis.memory.embeddings import GEMMA_FOLDER, Embedder, GemmaEmbedder, HashEmbedder
 from ojarvis.memory.graph import GraphStore
 from ojarvis.memory.store import MemoryStore
 from ojarvis.notifications import Notifier
@@ -68,6 +68,7 @@ from ojarvis.security.secrets import (
 )
 from ojarvis.settings_store import Preferences, SettingsStore
 from ojarvis.skills.service import SkillService
+from ojarvis.systeme1.plus_fort import plus_fort_disponible
 from ojarvis.telegram.bot import TelegramService
 from ojarvis.tools.base import ToolRegistry
 from ojarvis.tracing.tracer import TraceQueries, Tracer
@@ -80,6 +81,15 @@ log = get_logger(__name__)
 #: Modèle local de repli (voir la politique du routeur) et fréquence maximale de préchargement.
 LOCAL_MODEL = "ministral-3:3b"
 LOCAL_PRELOAD_EVERY_S = 300.0
+
+
+def _brancher_reglages(
+    context: ContextEngine, router: ModelRouter, holder: dict[str, Preferences]
+) -> None:
+    """Ce que le contexte lit dans les réglages à chaque message : les consignes de
+    l'utilisateur, et le modèle plus fort à proposer."""
+    context.consignes = lambda: holder["value"].consignes
+    context.plus_fort = lambda: plus_fort_disponible(router, lambda: relay_policy(holder["value"]))
 
 
 @dataclass
@@ -162,14 +172,16 @@ class Services:
         providers = providers if providers is not None else build_providers(secrets)
         holder: dict[str, Preferences] = {"value": preferences}
         router = _build_router(providers, catalog, bus=bus, tracer=tracer, holder=holder, http=http)
-        # « Tout Meta » n'appelle aucun modèle d'un autre éditeur : la mémoire y cherche par
-        # mots hachés plutôt qu'avec e5. Le changement de profil vaut au prochain démarrage.
+        # La mémoire cherche par le sens avec EmbeddingGemma 2, sur la machine, quel que soit
+        # le profil de modèles. Tests de bout en bout : mots hachés, rien à télécharger.
+        fake = config.dev_mode and os.environ.get("OJARVIS_FAKE_LLM") == "1"
         embedder = embedder or (
             HashEmbedder()
-            if preferences.model_profile == "meta"
-            else E5Embedder(config.paths.cache_dir / "models" / "multilingual-e5-small")
+            if fake
+            else GemmaEmbedder(config.paths.cache_dir / "models" / GEMMA_FOLDER)
         )
         memory, conversations, graph, context = await _assemble_memory(db, bus, embedder)
+        _brancher_reglages(context, router, holder)
 
         acts = await _assemble_actions(
             config,
@@ -203,6 +215,7 @@ class Services:
             graph=graph,
             relay=lambda: relay_policy(holder["value"]),
             machine=acts.added.machine if acts.added is not None else None,
+            systeme1=context.systeme1,
         )
         orchestrator = await _assemble_agents(
             acts, core, router=router, db=db, bus=bus, tracer=tracer
@@ -388,7 +401,7 @@ class Services:
 
     async def _start_memory(self) -> bool:
         """Charge le modèle d'embeddings (téléchargé s'il manque) puis démarre la mémoire."""
-        if not isinstance(self.embedder, E5Embedder) or self.embedder.status == "prêt":
+        if not isinstance(self.embedder, GemmaEmbedder) or self.embedder.status == "prêt":
             return True
         try:
             await self.embedder.ensure(self.http)
@@ -397,7 +410,15 @@ class Services:
             return False
         await self.memory.start()
         await self.conversations.start()
+        self.spawn(self._index_library())
         return True
+
+    async def _index_library(self) -> None:
+        """Les anciennes conversations, vectorisées en tâche de fond (après un changement de
+        modèle de sens) : Jarvis répond pendant ce temps, et les retrouve au fur et à mesure."""
+        done = await self.conversations.index_missing()
+        if done:
+            log.info("library_indexed", exchanges=done)
 
     @property
     def models_dir(self) -> Path:
