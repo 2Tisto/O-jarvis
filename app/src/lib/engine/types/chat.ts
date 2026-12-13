@@ -10,6 +10,8 @@ export interface Conversation {
   updated_at: string;
   message_count: number;
   preview: string;
+  /** Pendant une recherche : trouvée par le sens, par les mots, ou les deux. */
+  via?: "sens" | "mots" | "les deux" | null;
 }
 
 export interface StoredMessage {

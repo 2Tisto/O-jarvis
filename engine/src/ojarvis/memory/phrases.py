@@ -31,9 +31,19 @@ def phrases(texte: str) -> list[str]:
     return morceaux[:PAR_SOUVENIR] if len(morceaux) >= 2 else []
 
 
+#: Jusqu'à ce nombre de textes, leurs phrases s'effacent par numéro (64 par texte) ; au-delà,
+#: seuls les numéros qui existent : la liste dépasserait vite la limite de SQLite.
+_PAR_NUMERO = 8
+
+
 class PhraseIndex:
-    def __init__(self, db: Database, model_id: str, dim: int) -> None:
-        self.index = VectorIndex(db, "memory_phrase", model_id, dim)
+    """Les phrases de longs textes, rangées sous le numéro du texte : les longs souvenirs, et
+    les longues réponses de Jarvis pour l'Historique (`ojarvis.conversations.phrases`)."""
+
+    def __init__(
+        self, db: Database, model_id: str, dim: int, *, owner_type: str = "memory_phrase"
+    ) -> None:
+        self.index = VectorIndex(db, owner_type, model_id, dim)
 
     async def ensure(self) -> None:
         await self.index.ensure()
@@ -56,17 +66,26 @@ class PhraseIndex:
             await self.index.upsert(item_id * PAR_SOUVENIR + rang, vecteur)
 
     async def oublier(self, ids: list[int]) -> None:
-        await self.index.delete(
-            [i * PAR_SOUVENIR + rang for i in ids for rang in range(PAR_SOUVENIR)]
-        )
+        if len(ids) <= _PAR_NUMERO:
+            numeros = [i * PAR_SOUVENIR + rang for i in ids for rang in range(PAR_SOUVENIR)]
+        else:
+            voulus = set(ids)
+            numeros = [o for o in await self.index.owners() if o // PAR_SOUVENIR in voulus]
+        await self.index.delete(numeros)
 
     async def chercher(self, vecteur: Vectors, k: int) -> list[tuple[int, float]]:
         """Les souvenirs dont une phrase est proche, avec la meilleure de leurs phrases."""
-        meilleurs: dict[int, float] = {}
+        return [(item, score) for item, _, score in await self.chercher_phrases(vecteur, k)]
+
+    async def chercher_phrases(self, vecteur: Vectors, k: int) -> list[tuple[int, int, float]]:
+        """Les textes dont une phrase est proche : (texte, rang de sa meilleure phrase, score)."""
+        meilleures: dict[int, tuple[float, int]] = {}
         for rowid, score in await self.index.search(vecteur, k * 4):
-            item = rowid // PAR_SOUVENIR
-            meilleurs[item] = max(meilleurs.get(item, score), score)
-        return sorted(meilleurs.items(), key=lambda kv: -kv[1])[:k]
+            item, rang = divmod(rowid, PAR_SOUVENIR)
+            if item not in meilleures or score > meilleures[item][0]:
+                meilleures[item] = (score, rang)
+        ordre = sorted(meilleures.items(), key=lambda kv: -kv[1][0])[:k]
+        return [(item, rang, score) for item, (score, rang) in ordre]
 
     async def indexes(self, ids: list[int]) -> set[int]:
         """Parmi ces souvenirs, ceux qui ont déjà leurs phrases."""
