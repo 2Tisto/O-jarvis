@@ -339,6 +339,30 @@ def test_search_try_install_use_then_remove(
     ]
 
 
+async def test_the_registry_is_asked_again_when_it_times_out() -> None:
+    attempts: list[str] = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("lent", request=request)
+        return httpx.Response(200, json={"servers": [WIKI_ENTRY]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as http:
+        found = await registry.search(http, "wikipedia")
+    assert [e.name for e in found] == [WIKI]
+    assert len(attempts) == 2
+
+
+async def test_the_registry_gives_up_after_a_second_timeout() -> None:
+    def route(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("lent", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as http:
+        with pytest.raises(registry.RegistryError, match="ReadTimeout"):
+            await registry.fetch(http, WIKI, "0.2.6")
+
+
 def test_keys_go_to_the_keyring_and_never_come_back(
     client: TestClient,
     services: Services,
