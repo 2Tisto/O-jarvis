@@ -210,6 +210,7 @@ class Listening(VoiceParts):
         audio = self._utterance_audio(listening)
         self._listening = None
         self._turn_audio = list(listening.frames)
+        self._turn_after_wake = listening.after_wake
         self._set_state(VoiceState.THINKING)
         self._turn = asyncio.create_task(
             self._run_turn(
@@ -246,7 +247,12 @@ class Listening(VoiceParts):
             previous = self._turn_audio
             await self._cancel_turn(by="suite de la phrase")
             after = previous[-1].at if previous else since - FRAME_S
-            self._start_listening(previous[0].at if previous else since, replay=False)
+            # Les trames reprises recommencent au mot de réveil, s'il ouvrait la phrase.
+            self._start_listening(
+                previous[0].at if previous else since,
+                replay=False,
+                after_wake=self._turn_after_wake and bool(previous),
+            )
             if self._listening is not None:
                 self._listening.frames = previous + [f for f in self._history if f.at > after]
                 self._endpointer.speaking = True

@@ -241,6 +241,20 @@ async def test_the_end_of_the_wake_word_is_not_shown_in_the_request() -> None:
         assert r.chat.calls[0]["text"] == "quelle est la capitale du Bénin ?"
 
 
+async def test_the_end_of_the_wake_word_stays_out_when_the_sentence_goes_on() -> None:
+    # Une pause, puis la suite pendant que Jarvis réfléchit : le tour repart avec toute la
+    # phrase, qui recommence au mot de réveil.
+    audio = build_audio(
+        ("silence", 0.5), ("wake", 0.8), ("speech", 1.0), ("silence", 0.6), ("speech", 1.0)
+    )
+    stt = FakeSTT(["Parvice, quelle est la capitale", "Parvice, quelle est la capitale du Bénin ?"])
+    async with rig(audio, stt=stt, chat=FakeChat(hang=True)) as r:
+        await wait_until(lambda: len(r.chat.calls) == 2, limit=10)
+        interrupted = [e.payload["by"] for e in r.events if e.type == "voice.interrupted"]
+        assert interrupted == ["suite de la phrase"]
+        assert r.chat.calls[1]["text"] == "quelle est la capitale du Bénin ?"
+
+
 async def test_push_to_talk_keeps_a_first_word_like_the_end_of_jarvis() -> None:
     audio = build_audio(("silence", 0.5), ("speech", 1.0))
     async with rig(audio, stt=FakeSTT(["Parvice, quelle heure est-il ?"])) as r:
