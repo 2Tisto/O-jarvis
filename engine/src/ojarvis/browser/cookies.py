@@ -47,56 +47,54 @@ BROWSERS: dict[str, tuple[str, str, str]] = {
 _CHROME_EPOCH_OFFSET_S = 11_644_473_600
 _SAME_SITE = {0: "None", 1: "Lax", 2: "Strict"}
 
-#: « co.uk », « com.bj » : un domaine sous un de ces niveaux garde trois parties.
-_SECOND_LEVELS = {"co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go", "gouv"}
-
-#: Domaines sensibles : décochés par défaut et signalés quand on en importe plusieurs.
-SENSITIVE_DOMAINS = frozenset(
+#: Services sensibles, reconnus à leur nom dans tous les pays (google.fr comme google.com) :
+#: décochés par défaut, et l'import qui en contient un demande une seconde confirmation.
+SENSITIVE_NAMES = frozenset(
     {
         # Messageries et comptes
-        "google.com",
-        "gmail.com",
-        "outlook.com",
-        "live.com",
-        "microsoft.com",
-        "microsoftonline.com",
-        "office.com",
-        "yahoo.com",
-        "proton.me",
-        "protonmail.com",
-        "icloud.com",
-        "apple.com",
-        "whatsapp.com",
-        "messenger.com",
-        "telegram.org",
-        "signal.org",
-        "discord.com",
-        "slack.com",
-        "facebook.com",
-        "instagram.com",
+        "google",
+        "gmail",
+        "outlook",
+        "live",
+        "microsoft",
+        "microsoftonline",
+        "office",
+        "yahoo",
+        "proton",
+        "protonmail",
+        "icloud",
+        "apple",
+        "whatsapp",
+        "messenger",
+        "telegram",
+        "signal",
+        "discord",
+        "slack",
+        "facebook",
+        "instagram",
         # Paiement
-        "paypal.com",
-        "stripe.com",
-        "wise.com",
-        "revolut.com",
-        "payoneer.com",
-        "binance.com",
-        "coinbase.com",
+        "paypal",
+        "stripe",
+        "wise",
+        "revolut",
+        "payoneer",
+        "binance",
+        "coinbase",
         # Administration (code, hébergement, domaines)
-        "github.com",
-        "gitlab.com",
-        "bitbucket.org",
-        "amazon.com",
-        "aws.amazon.com",
-        "azure.com",
-        "cloudflare.com",
-        "vercel.com",
-        "netlify.com",
-        "heroku.com",
-        "digitalocean.com",
-        "ovh.com",
-        "godaddy.com",
-        "namecheap.com",
+        "github",
+        "gitlab",
+        "bitbucket",
+        "amazon",
+        "aws",
+        "azure",
+        "cloudflare",
+        "vercel",
+        "netlify",
+        "heroku",
+        "digitalocean",
+        "ovh",
+        "godaddy",
+        "namecheap",
     }
 )
 _SENSITIVE_WORDS = re.compile(
@@ -158,23 +156,34 @@ class SiteCookies:
     sensitive: bool
 
 
-def site_of(host: str) -> str | None:
-    """« .mail.google.com » → « google.com » ; « www.service.gouv.bj » → « service.gouv.bj »."""
-    labels = host.strip().lstrip(".").lower().removeprefix("www.").split(".")
+def proven_sites(hosts: Iterable[str]) -> set[str]:
+    """Les domaines qui ont un cookie de domaine (« .google.com ») : de vrais sites. Chrome
+    refuse un cookie posé sur un suffixe public (« .github.io », « .co.uk »)."""
+    return {h.strip().lower().lstrip(".") for h in hosts if h.strip().startswith(".")}
+
+
+def site_of(host: str, proven: set[str]) -> str | None:
+    """Le site d'un hôte : son parent le plus court qui est un vrai site prouvé (« .google.com »
+    a des cookies : « mail.google.com » → « google.com »). Sans preuve, l'hôte reste seul :
+    « alice.github.io » ne se fond jamais dans « github.io », où tout le monde a sa page."""
+    name = host.strip().lstrip(".").lower().removeprefix("www.")
+    labels = name.split(".")
     if len(labels) < 2 or not labels[-1].isalpha():
         return None  # localhost, adresse IP
-    keep = 3 if len(labels) >= 3 and labels[-2] in _SECOND_LEVELS and len(labels[-1]) == 2 else 2
+    site = next((p for p in reversed(parents(name)) if p in proven), name)
     try:
-        return normalize_domain(".".join(labels[-keep:]))
+        return normalize_domain(site)
     except InvalidInputError:
         return None
 
 
-def is_sensitive(domain: str) -> bool:
-    """Banques, messageries, comptes administrateur : à cocher un par un, en connaissance."""
-    if any(domain == d or domain.endswith("." + d) for d in SENSITIVE_DOMAINS):
+def is_sensitive(domain: str, hosts: Iterable[str] = ()) -> bool:
+    """Banques, messageries, comptes administrateur : à cocher un par un, en connaissance.
+    Le nom du service compte dans tous les pays (google.fr) ; un mot qui trahit un compte
+    (« banking. », « admin. ») compte aussi sur les hôtes regroupés dans le site."""
+    if any(label in SENSITIVE_NAMES for label in domain.split(".")[:-1]):
         return True
-    return _SENSITIVE_WORDS.search(domain) is not None
+    return any(_SENSITIVE_WORDS.search(h) for h in (domain, *hosts))
 
 
 def find_source(home: Path, source_id: str) -> BrowserSource:
@@ -289,12 +298,16 @@ def list_domains(source: BrowserSource) -> list[SiteCookies]:
         rows = connection.execute(
             "SELECT host_key, COUNT(*) AS n FROM cookies GROUP BY host_key"
         ).fetchall()
+    hosts = [(str(row["host_key"] or ""), int(row["n"])) for row in rows]
+    proven = proven_sites(host for host, _ in hosts)
     counts: Counter[str] = Counter()
-    for row in rows:
-        site = site_of(str(row["host_key"] or ""))
+    grouped: dict[str, list[str]] = {}
+    for host, n in hosts:
+        site = site_of(host, proven)
         if site is not None:
-            counts[site] += int(row["n"])
-    return [SiteCookies(d, n, is_sensitive(d)) for d, n in sorted(counts.items())]
+            counts[site] += n
+            grouped.setdefault(site, []).append(host.lstrip(".").lower())
+    return [SiteCookies(d, n, is_sensitive(d, grouped[d])) for d, n in sorted(counts.items())]
 
 
 def read_cookies(

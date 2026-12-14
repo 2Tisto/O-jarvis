@@ -284,16 +284,15 @@ class ImportManyOut(BaseModel):
 async def import_many_cookies(body: ImportManyIn, services: ServicesDep) -> ImportManyOut:
     """Plusieurs domaines en une validation : chacun est nommé dans ta confirmation.
 
-    Tous les domaines du profil d'un coup : niveau 3, double confirmation.
+    Un domaine sensible, beaucoup de domaines ou tous ceux du profil : niveau 3, double
+    confirmation (vérifiée ici, pas seulement dans l'interface).
     """
-    everything = await services.browser.covers_profile(body.source, body.domains)
-    if everything and not body.double_confirm:
+    level = await services.browser.import_level(body.source, body.domains)
+    if level == 3 and not body.double_confirm:
         raise DoubleConfirmationRequiredError(
-            "Importer tous les domaines de ce profil : confirme une seconde fois."
+            "Domaines sensibles ou import en masse : confirme une seconde fois."
         )
-    batch = await services.browser.import_many(
-        body.source, body.domains, level=3 if everything else 2
-    )
+    batch = await services.browser.import_many(body.source, body.domains, level=level)
     return ImportManyOut(
         imported=[
             GrantOut(domain=g.domain, source=g.source, imported_at=g.imported_at, count=g.count)
