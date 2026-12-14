@@ -121,10 +121,15 @@ def _clean(value: str, name: str) -> str:
     return cleaned
 
 
-def _fingerprint(name: str, version: str, env: Mapping[str, str]) -> str:
-    """Empreinte d'un essai : le serveur, sa version et ses réglages (clés comprises, hachées)."""
+def _fingerprint(
+    entry: RegistryEntry, option: InstallOption, runtimes: Runtimes, env: Mapping[str, str]
+) -> str:
+    """Empreinte d'un essai : le serveur, sa version, la façon de le lancer ici (l'option
+    choisie, et Docker, bubblewrap ou en ligne) et ses réglages (clés comprises, hachées).
+    Docker arrêté entre l'essai et « Installer » : l'empreinte change, l'essai est refait."""
     digest = hashlib.sha256()
-    for part in (name, version, *(f"{k}={v}" for k, v in sorted(env.items()))):
+    launch = (entry.name, entry.version, option.kind, option.identifier, runtimes.runner(option))
+    for part in (*launch, *(f"{k}={v}" for k, v in sorted(env.items()))):
         digest.update(part.encode())
         digest.update(b"\0")
     return digest.hexdigest()
@@ -268,7 +273,7 @@ class McpRegistryService:
             await connection.close()
         seconds = round(time.perf_counter() - started, 1)
         runner = runtimes.runner(option) if self._launcher is None else "essai"
-        key = _fingerprint(entry.name, entry.version, env)
+        key = _fingerprint(entry, option, runtimes, env)
         if not ready:
             self._probes.pop(key, None)
             log.info("mcp_probe_failed", server=server_id, seconds=seconds, error=error)
@@ -282,12 +287,14 @@ class McpRegistryService:
         self,
         entry: RegistryEntry,
         option: InstallOption,
+        runtimes: Runtimes,
         variables: Mapping[str, str] | None,
         secrets: Mapping[str, str] | None,
     ) -> ProbeResult | None:
-        """L'essai réussi juste avant, avec exactement les mêmes réglages (sinon rien)."""
+        """L'essai réussi juste avant, lancé de la même façon avec exactement les mêmes
+        réglages (sinon rien)."""
         env = environment(option, variables or {}, secrets or {})
-        key = _fingerprint(entry.name, entry.version, env)
+        key = _fingerprint(entry, option, runtimes, env)
         found = self._probes.get(key)
         if found is None:
             return None
@@ -311,11 +318,11 @@ class McpRegistryService:
         try:
             async with self._lock:
                 step = "fiche du registre"
-                entry, option, _ = await self.plan(name, version)
+                entry, option, runtimes = await self.plan(name, version)
                 if self._existing_id(entry.name) is not None:
                     raise ConflictError(f"« {entry.title} » est déjà installé : retire-le d'abord.")
                 step = "essai"
-                result = self._recent_probe(entry, option, variables, secrets)
+                result = self._recent_probe(entry, option, runtimes, variables, secrets)
                 if result is None:
                     result = await self.probe(name, version, variables, secrets)
                 else:

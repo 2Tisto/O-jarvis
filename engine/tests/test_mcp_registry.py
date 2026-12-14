@@ -387,6 +387,25 @@ def test_other_settings_need_a_new_try_before_install(
     assert isolated[1][2] == {"MCP_LOG_LEVEL": "debug"}
 
 
+def test_a_try_launched_another_way_is_not_reused(
+    client: TestClient,
+    services: Services,
+    registry_api: list[str],
+    isolated: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"name": WIKI, "version": "0.2.6"}
+    assert client.post("/v1/mcp/probe", json=body).json()["ok"] is True  # dans Docker
+
+    async def without_docker() -> Runtimes:  # Docker arrêté avant « Installer »
+        return Runtimes(bwrap="/usr/bin/bwrap", npx="/usr/bin/npx")
+
+    monkeypatch.setattr(services.mcp, "_runtimes", without_docker)
+    installed = client.post("/v1/mcp/servers", json={**body, "double_confirm": True})
+    assert installed.status_code == 201
+    assert len(isolated) == 3  # essai dans Docker, nouvel essai avec bubblewrap, serveur installé
+
+
 def test_keys_go_to_the_keyring_and_never_come_back(
     client: TestClient,
     services: Services,
