@@ -288,7 +288,7 @@ describe("Réglages du navigateur", () => {
     });
   }
 
-  it("importe plusieurs domaines en une validation, les sensibles décochés", async () => {
+  it("« Tout sélectionner » laisse les sensibles décochés et demande une seconde confirmation", async () => {
     const { client, calls } = batchEngine();
     const user = userEvent.setup();
     renderScreen(<SettingsScreen />, { client, path: "/?section=navigateur" });
@@ -302,8 +302,13 @@ describe("Réglages du navigateur", () => {
     expect(within(list).getByRole("checkbox", { name: /mabanque\.bj/ })).not.toBeChecked();
     expect(within(list).getByRole("checkbox", { name: /notion\.so/ })).toBeChecked();
     expect(within(list).getByRole("checkbox", { name: /wikipedia\.org/ })).toBeChecked();
-    await user.click(screen.getByRole("button", { name: "Importer la sélection…" }));
+    // Tous les domaines ordinaires du profil : un import en masse, même sans sensible.
+    const submit = screen.getByRole("button", { name: "Importer la sélection…" });
+    expect(submit).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: /Je comprends/ }));
+    await user.click(submit);
     const dialog = await screen.findByRole("alertdialog", { name: "Importer 2 domaines ?" });
+    expect(dialog).toHaveTextContent("Seconde confirmation");
     const named = within(dialog).getByRole("list", { name: "Domaines à importer" });
     expect(named).toHaveTextContent("notion.so");
     expect(named).toHaveTextContent("wikipedia.org");
@@ -314,13 +319,37 @@ describe("Réglages du navigateur", () => {
       expect(call?.body).toEqual({
         source: "chrome:Default",
         domains: ["notion.so", "wikipedia.org"],
-        double_confirm: false,
+        double_confirm: true,
       });
     });
     expect(await screen.findByText("2 domaines importés.")).toBeInTheDocument();
   });
 
-  it("tous les domaines d'un profil demandent une seconde confirmation", async () => {
+  it("« Tout sélectionner » ne prend que les domaines filtrés ; une seule validation", async () => {
+    const { client, calls } = batchEngine();
+    const user = userEvent.setup();
+    renderScreen(<SettingsScreen />, { client, path: "/?section=navigateur" });
+    await user.click(await screen.findByRole("button", { name: "Lister les domaines" }));
+    await user.type(await screen.findByLabelText("Filtrer les domaines"), "notion");
+    await user.click(screen.getByRole("button", { name: "Tout sélectionner" }));
+    expect(screen.queryByRole("checkbox", { name: /Je comprends/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Importer la sélection…" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Importer 1 domaine ?" });
+    expect(dialog).not.toHaveTextContent("Seconde confirmation");
+    const named = within(dialog).getByRole("list", { name: "Domaines à importer" });
+    expect(named).not.toHaveTextContent("wikipedia.org");
+    await user.click(within(dialog).getByRole("button", { name: "Importer" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/v1/browser/cookies/batch");
+      expect(call?.body).toEqual({
+        source: "chrome:Default",
+        domains: ["notion.so"],
+        double_confirm: false,
+      });
+    });
+  });
+
+  it("un domaine sensible coché demande une seconde confirmation", async () => {
     const { client, calls } = batchEngine();
     const user = userEvent.setup();
     renderScreen(<SettingsScreen />, { client, path: "/?section=navigateur" });
