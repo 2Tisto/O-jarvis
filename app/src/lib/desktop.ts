@@ -50,12 +50,13 @@ export async function watchShortcut(onTalk: () => void): Promise<UnlistenFn> {
 
 /**
  * AppImage sans lanceur (#25) : avec ton accord, la coque l'installe dans
- * ~/.local/share/applications puis réessaie d'enregistrer le raccourci.
+ * ~/.local/share/applications puis réessaie d'enregistrer le raccourci. L'état suivant
+ * (« demande », puis « pret » ou « indisponible ») arrive par ses événements, dans
+ * l'ordre : il n'est jamais forcé ici, où il pourrait en écraser un plus récent.
  */
 export async function installShortcutLauncher(): Promise<void> {
   if (runtime !== "tauri") return;
   await invoke("shortcut_install_launcher");
-  useShortcutStore.setState({ status: { state: "demande", trigger: null, error: null } });
 }
 
 let permission: boolean | null = null;

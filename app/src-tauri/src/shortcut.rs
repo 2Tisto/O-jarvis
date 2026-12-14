@@ -8,9 +8,12 @@
 //! `.deb` l'installe ; l'AppImage non (« App info not found »). Lancée depuis une AppImage
 //! sans lanceur, l'app le dit (état « lanceur_absent ») et propose de l'installer dans
 //! `~/.local/share/applications` ; avec ton accord, elle l'écrit puis réessaie (#25).
+//! Le lanceur du `.deb` suffit au portail, même pour l'AppImage : le nôtre, qui le
+//! masquerait dans le menu, est alors retiré.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
@@ -49,15 +52,50 @@ fn launcher_path(data: &Path) -> PathBuf {
     data.join("applications").join(format!("{APP_ID}.desktop"))
 }
 
-/// Chemin de l'exécutable pour la ligne Exec d'un lanceur (spécification freedesktop) :
-/// entre guillemets ; guillemet, accent grave, dollar et barre oblique inverse échappés
-/// (la barre d'échappement elle-même doublée dans le fichier) ; pourcent doublé.
+/// Dossiers système des lanceurs : `$XDG_DATA_DIRS` (chemins absolus), sinon
+/// `/usr/local/share` et `/usr/share` (spécification freedesktop).
+fn data_dirs(xdg_data_dirs: Option<&str>) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = xdg_data_dirs
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| Path::new(d).is_absolute())
+        .map(PathBuf::from)
+        .collect();
+    if dirs.is_empty() {
+        vec![
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ]
+    } else {
+        dirs
+    }
+}
+
+/// Une valeur de type chaîne d'un fichier `.desktop` : barre oblique inverse et caractères
+/// de contrôle échappés (une nouvelle ligne ne doit pas ouvrir une autre clé).
+fn desktop_string(value: &str) -> String {
+    let mut escaped = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// Chemin de l'exécutable pour la ligne Exec (spécification freedesktop) : entre
+/// guillemets, guillemet, accent grave, dollar et barre oblique inverse précédés d'une
+/// barre, pourcent doublé ; puis échappé comme toute chaîne du fichier.
 fn exec_quote(path: &str) -> String {
     let mut quoted = String::from("\"");
     for c in path.chars() {
         match c {
             '"' | '`' | '$' | '\\' => {
-                quoted.push_str("\\\\");
+                quoted.push('\\');
                 quoted.push(c);
             }
             '%' => quoted.push_str("%%"),
@@ -65,19 +103,22 @@ fn exec_quote(path: &str) -> String {
         }
     }
     quoted.push('"');
-    quoted
+    desktop_string(&quoted)
 }
 
-/// Le lanceur d'une AppImage : celui du `.deb`, avec `Exec` vers l'AppImage.
+/// Le lanceur d'une AppImage : celui du `.deb`, avec `Exec` vers l'AppImage. `TryExec` :
+/// l'AppImage supprimée, le menu ignore ce lanceur au lieu d'en montrer un cassé.
 fn appimage_entry(appimage: &str) -> String {
     let exec = format!("Exec={}", exec_quote(appimage));
+    let try_exec = format!("TryExec={}", desktop_string(appimage));
     let icon = format!("Icon={ICON_NAME}");
-    let lines: [&str; 11] = [
+    let lines: [&str; 12] = [
         "[Desktop Entry]",
         "Type=Application",
         "Name=O-jarvis",
         "Comment=Assistant personnel : on lui parle, il se souvient, il agit sous ton contrôle",
         &exec,
+        &try_exec,
         &icon,
         "Terminal=false",
         "Categories=Utility;",
@@ -104,6 +145,33 @@ fn launcher_state(existing: Option<&str>, appimage: &str) -> Launcher {
             Launcher::Moved
         }
         Some(_) => Launcher::Present,
+    }
+}
+
+/// Ce que le démarrage fait du lanceur avant d'écouter le portail.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Le portail trouvera l'app : écouter.
+    Listen,
+    /// AppImage sans lanceur nulle part : proposer de l'installer (Réglages), sans écouter.
+    Offer,
+    /// Notre lanceur vise une AppImage déplacée : le réécrire, puis écouter.
+    Update,
+    /// Le `.deb` a son lanceur : retirer le nôtre, qui le masquerait, puis écouter.
+    RemoveOurs,
+}
+
+/// `own` : le lanceur du dossier personnel ; `system` : un lanceur dans un dossier système
+/// (le `.deb`) ; `appimage` : le chemin de l'AppImage en cours.
+fn plan(own: Option<&str>, system: bool, appimage: Option<&str>) -> Plan {
+    let ours = own.is_some_and(|text| text.contains(APPIMAGE_MARK));
+    if system {
+        return if ours { Plan::RemoveOurs } else { Plan::Listen };
+    }
+    match appimage.map(|path| launcher_state(own, path)) {
+        Some(Launcher::Missing) => Plan::Offer,
+        Some(Launcher::Moved) => Plan::Update,
+        Some(Launcher::Present) | None => Plan::Listen,
     }
 }
 
@@ -152,30 +220,48 @@ fn set_status(app: &AppHandle, status: ShortcutStatus) {
 
 /// Lance l'écoute en tâche de fond ; un échec n'empêche jamais l'app de démarrer.
 pub fn spawn(app: AppHandle) {
-    if let (Some(appimage), Some(data)) = (current_appimage(), current_data_home()) {
-        let existing = std::fs::read_to_string(launcher_path(&data)).ok();
-        match launcher_state(existing.as_deref(), &appimage) {
-            Launcher::Missing => {
-                // Sans lanceur, le portail refuserait (« App info not found ») : on te demande.
-                log::info!("AppImage sans lanceur : installation proposée dans Réglages");
-                set_status(
-                    &app,
-                    ShortcutStatus {
-                        state: "lanceur_absent",
-                        trigger: None,
-                        error: None,
-                    },
-                );
-                return;
+    let data = current_data_home();
+    let own_path = data.as_deref().map(launcher_path);
+    let own = own_path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    let system = data_dirs(xdg_data_dirs.as_deref())
+        .iter()
+        .filter(|dir| Some(dir.as_path()) != data.as_deref())
+        .any(|dir| launcher_path(dir).is_file());
+    let appimage = current_appimage();
+    match plan(own.as_deref(), system, appimage.as_deref()) {
+        Plan::Offer => {
+            // Sans lanceur, le portail refuserait (« App info not found ») : on te demande.
+            log::info!("AppImage sans lanceur : installation proposée dans Réglages");
+            set_status(
+                &app,
+                ShortcutStatus {
+                    state: "lanceur_absent",
+                    trigger: None,
+                    error: None,
+                },
+            );
+            return;
+        }
+        Plan::Update => {
+            // Lanceur déjà accepté, pour une AppImage déplacée depuis : chemin mis à jour.
+            if let Some(appimage) = &appimage
+                && let Err(error) = write_launcher(appimage)
+            {
+                log::warn!("mise à jour du lanceur impossible : {error}");
             }
-            Launcher::Moved => {
-                // Lanceur déjà accepté, pour une AppImage déplacée depuis : chemin mis à jour.
-                if let Err(error) = write_launcher(&appimage) {
-                    log::warn!("mise à jour du lanceur impossible : {error}");
+        }
+        Plan::RemoveOurs => {
+            if let Some(path) = &own_path {
+                match std::fs::remove_file(path) {
+                    Ok(()) => log::info!("lanceur de l'AppImage retiré : le .deb a le sien"),
+                    Err(error) => log::warn!("lanceur de l'AppImage non retiré : {error}"),
                 }
             }
-            Launcher::Present => {}
         }
+        Plan::Listen => {}
     }
     listen_in_background(app);
 }
@@ -191,15 +277,31 @@ pub fn shortcut_install_launcher(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Une seule écoute du portail à la fois (le bouton d'installation cliqué deux fois ne
+/// double pas la session).
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+/// Vrai pour le premier appelant ; faux tant que l'écoute en cours n'est pas finie.
+fn claim(flag: &AtomicBool) -> bool {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
 fn listen_in_background(app: AppHandle) {
+    if !claim(&LISTENING) {
+        log::info!("raccourci global : une écoute est déjà en cours");
+        return;
+    }
+    // Posé avant de rendre la main : l'interface ne le force jamais elle-même, et un
+    // « indisponible » arrivé ensuite n'est pas écrasé.
+    set_status(
+        &app,
+        ShortcutStatus {
+            state: "demande",
+            ..ShortcutStatus::default()
+        },
+    );
     tauri::async_runtime::spawn(async move {
-        set_status(
-            &app,
-            ShortcutStatus {
-                state: "demande",
-                ..ShortcutStatus::default()
-            },
-        );
         if let Err(error) = listen(&app).await {
             log::warn!("raccourci global indisponible : {error}");
             set_status(
@@ -211,6 +313,7 @@ fn listen_in_background(app: AppHandle) {
                 },
             );
         }
+        LISTENING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -296,6 +399,53 @@ mod tests {
         );
         assert_eq!(exec_quote("/a b/100%.AppImage"), r#""/a b/100%%.AppImage""#);
         assert_eq!(exec_quote(r#"/x/"$y"#), r#""/x/\\"\\$y""#);
+        // Une barre dans le chemin : doublée pour Exec, puis encore pour la chaîne.
+        assert_eq!(exec_quote(r"/a\b"), r#""/a\\\\b""#);
+        // Une nouvelle ligne n'ouvre pas une autre clé.
+        assert_eq!(exec_quote("/a\nExec=x"), r#""/a\nExec=x""#);
+    }
+
+    #[test]
+    fn system_launchers_are_looked_up_in_the_xdg_data_dirs() {
+        let default = vec![
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ];
+        assert_eq!(data_dirs(None), default);
+        assert_eq!(data_dirs(Some("")), default);
+        assert_eq!(
+            data_dirs(Some("relatif:/opt/share")),
+            vec![PathBuf::from("/opt/share")]
+        );
+    }
+
+    #[test]
+    fn the_deb_launcher_is_enough_and_ours_steps_aside() {
+        let here = "/home/ana/O-jarvis.AppImage";
+        let ours = appimage_entry(here);
+        let hand = "[Desktop Entry]\nExec=o-jarvis\n";
+        // Le .deb installé : l'AppImage écoute tout de suite, sans rien proposer.
+        assert_eq!(plan(None, true, Some(here)), Plan::Listen);
+        // Notre lanceur masquerait celui du .deb : retiré, qu'on lance l'un ou l'autre.
+        assert_eq!(plan(Some(&ours), true, Some(here)), Plan::RemoveOurs);
+        assert_eq!(plan(Some(&ours), true, None), Plan::RemoveOurs);
+        // Un lanceur écrit à la main n'est jamais touché.
+        assert_eq!(plan(Some(hand), true, None), Plan::Listen);
+        // Sans .deb : proposer, mettre à jour ou écouter.
+        assert_eq!(plan(None, false, Some(here)), Plan::Offer);
+        let old = appimage_entry("/home/ana/Téléchargements/O-jarvis.AppImage");
+        assert_eq!(plan(Some(&old), false, Some(here)), Plan::Update);
+        assert_eq!(plan(Some(&ours), false, Some(here)), Plan::Listen);
+        assert_eq!(plan(None, false, None), Plan::Listen);
+    }
+
+    #[test]
+    fn only_one_listener_at_a_time() {
+        let flag = AtomicBool::new(false);
+        assert!(claim(&flag));
+        assert!(!claim(&flag));
+        flag.store(false, Ordering::SeqCst);
+        assert!(claim(&flag));
     }
 
     #[test]
@@ -303,6 +453,7 @@ mod tests {
         let entry = appimage_entry("/opt/O-jarvis.AppImage");
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\nName=O-jarvis\n"));
         assert!(entry.contains("\nExec=\"/opt/O-jarvis.AppImage\"\n"));
+        assert!(entry.contains("\nTryExec=/opt/O-jarvis.AppImage\n"));
         assert!(entry.contains("\nIcon=o-jarvis\n"));
         assert!(entry.contains("\nStartupWMClass=o-jarvis\n"));
         assert!(entry.ends_with("X-OJarvis-AppImage=true\n"));

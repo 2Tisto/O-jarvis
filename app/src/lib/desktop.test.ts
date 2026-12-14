@@ -15,11 +15,18 @@ vi.mock("@tauri-apps/api/core", async (original) => ({
 const { installShortcutLauncher, useShortcutStore } = await import("./desktop");
 
 describe("Raccourci global depuis l'AppImage (#25)", () => {
-  it("installe le lanceur sur demande, puis attend la confirmation d'Ubuntu", async () => {
+  it("installe le lanceur sur demande ; l'état suivant vient de la coque", async () => {
     useShortcutStore.setState({ status: { state: "lanceur_absent", trigger: null, error: null } });
+    // Le portail refuse avant même la réponse de la commande : son événement arrive d'abord.
+    invoke.mockImplementationOnce(() => {
+      useShortcutStore.setState({
+        status: { state: "indisponible", trigger: null, error: "App info not found" },
+      });
+      return Promise.resolve(null);
+    });
     await installShortcutLauncher();
     expect(invoke).toHaveBeenCalledWith("shortcut_install_launcher");
-    expect(useShortcutStore.getState().status.state).toBe("demande");
+    expect(useShortcutStore.getState().status.state).toBe("indisponible");
   });
 
   it("garde l'état si la coque refuse", async () => {
